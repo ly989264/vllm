@@ -32,8 +32,11 @@ else:
     ModelRunnerOutput = object
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 _R = TypeVar("_R")
+# Names that vllm-ascend imports from this module.
+pd_claim_finish, pd_execution, pd_release_claims, pd_sample = pd_hooks.worker.EXPORTED
 
 
 class CompilationTimes(NamedTuple):
@@ -348,6 +351,7 @@ class WorkerWrapperBase:
         with set_current_vllm_config(self.vllm_config):
             self.worker.initialize_from_config(kv_cache_config)  # type: ignore
 
+    @pd_hooks.worker.init_device_scope
     def init_device(self):
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
@@ -367,12 +371,15 @@ class WorkerWrapperBase:
                 req_data.mm_features
             )
 
+    @pd_hooks.worker.execute_scope
     def execute_model(
         self, scheduler_output: SchedulerOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         self._apply_mm_cache(scheduler_output)
 
         return self.worker.execute_model(scheduler_output)
+
+    sample_tokens = pd_hooks.worker.wrapper_sample
 
     def reset_mm_cache(self) -> None:
         mm_receiver_cache = self.mm_receiver_cache

@@ -74,9 +74,14 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 
 class Scheduler(SchedulerInterface):
+    # Set in __init__; the class values cover schedulers built without it.
+    _pd_decode = False
+    _pd_kv_ready_open: "list[Request] | tuple[()]" = ()
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -89,6 +94,7 @@ class Scheduler(SchedulerInterface):
         log_stats: bool = False,
     ) -> None:
         self.vllm_config = vllm_config
+        self._pd_engine_id = pd_hooks.diag.new_id("engine")
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
@@ -410,6 +416,8 @@ class Scheduler(SchedulerInterface):
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
 
+        pd_hooks.scheduler.init_decode(self, vllm_config)
+
     def _mamba_block_aligned_split(
         self,
         request: Request,
@@ -559,6 +567,9 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        return pd_hooks.scheduler.schedule(self, throttle_prefills)
+
+    def _schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -868,6 +879,7 @@ class Scheduler(SchedulerInterface):
                 assert request_queue is not None
 
                 request = request_queue.peek_request()
+                pd_hooks.request.queue_transition(request, "candidate")
                 request_id = request.request_id
 
                 # try to promote blocked statuses while traversing skipped queue.
@@ -934,7 +946,7 @@ class Scheduler(SchedulerInterface):
                             num_new_local_computed_tokens - partial_tail
                         )
                         ext_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
+                            pd_hooks.scheduler.lookup(self, self.connector.get_num_new_matched_tokens)(
                                 request, block_aligned_local
                             )
                         )
@@ -1242,6 +1254,7 @@ class Scheduler(SchedulerInterface):
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
+                request.pd_execution_id = pd_hooks.diag.current().get("execution_id")
                 if self.log_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
@@ -1405,6 +1418,7 @@ class Scheduler(SchedulerInterface):
             )
 
         scheduler_output = SchedulerOutput(
+            pd_execution_id=pd_hooks.diag.current().get("execution_id"),
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,
@@ -1451,6 +1465,7 @@ class Scheduler(SchedulerInterface):
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
+        pd_hooks.scheduler.after_schedule(self, num_scheduled_tokens, scheduled_spec_decode_tokens, scheduler_output, preempted_reqs, total_num_scheduled_tokens)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         return scheduler_output
@@ -1914,6 +1929,7 @@ class Scheduler(SchedulerInterface):
                     num_scheduled_tokens,
                 )
             )
+        pd_hooks.scheduler.kv_load_failed(self, failed_kv_load_req_ids)
 
         # Persist per-step routed experts into the scheduler-side slot
         # buffer (CPU->CPU fancy-index assign; ~few MB per step).
@@ -2482,9 +2498,11 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            pd_hooks.scheduler.add_request_identity(self, request)
             if request.resumable:
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)
+            pd_hooks.request.queue_transition(request, "queued")
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
@@ -2545,6 +2563,7 @@ class Scheduler(SchedulerInterface):
 
         # Second pass: set status and free requests
         for request in valid_requests:
+            pd_hooks.scheduler.kv_ready_finish(self, request, finished_status)
             delay_free_blocks = False
             if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 delay_free_blocks = (
@@ -2562,6 +2581,7 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        pd_hooks.request.queue_transition(request, "finished")
 
         self._inflight_prefills.discard(request)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
@@ -2816,6 +2836,7 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        pd_hooks.scheduler.shutdown(self)
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
@@ -2969,6 +2990,7 @@ class Scheduler(SchedulerInterface):
             # in KVConnectorOutput.finished_recving
             if request.request_id not in self.finished_recving_kv_req_ids:
                 return False
+            pd_hooks.scheduler.kv_ready_promoted(self, request)
             self._update_waiting_for_remote_kv(request)
             if request.num_preemptions:
                 request.status = RequestStatus.PREEMPTED
@@ -3015,6 +3037,7 @@ class Scheduler(SchedulerInterface):
             assert req_id in self.requests
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                pd_hooks.scheduler.kv_ready_seen(self, req_id, req)
                 self.finished_recving_kv_req_ids.add(req_id)
             else:
                 assert RequestStatus.is_finished(req.status)
