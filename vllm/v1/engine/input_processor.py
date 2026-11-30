@@ -31,6 +31,8 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
 from vllm.utils.async_utils import make_async
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.metrics import pd_diagnostics as diag
+from vllm.v1.metrics.pd_hooks import frontend as pd_front
 
 logger = init_logger(__name__)
 
@@ -70,9 +72,10 @@ class InputProcessor:
         # Raw-prompt preprocessing (tokenization and multimodal processing)
         # is blocking, so async callers should run it on the renderer's
         # thread pool to keep their event loop responsive.
-        self.process_inputs_async = make_async(
-            self.process_inputs, executor=self.renderer._executor
+        process_in_executor = make_async(
+            self._process_inputs_with_context, executor=self.renderer._executor
         )
+        self.process_inputs_async = pd_front.with_context_snapshot(process_in_executor)
 
     @property
     def tokenizer(self) -> TokenizerLike | None:
@@ -277,6 +280,11 @@ class InputProcessor:
             )
         else:
             request.request_id = f"{request.external_req_id}-{random_uuid():.8}"
+        pd_front.link_request_id(request)
+
+    def _process_inputs_with_context(self, context, owner, *args, **kwargs):
+        with diag.scope(**context), diag.collect(owner):
+            return self.process_inputs(*args, **kwargs)
 
     def process_inputs(
         self,
@@ -435,6 +443,8 @@ class InputProcessor:
             trace_headers=trace_headers,
             resumable=resumable,
             session_id=session_id,
+            pd_tokenization=engine_input.get("pd_tokenization"),
+            pd_identity=pd_front.batch_identity(diag.current_batch()),
         )
 
     def _validate_prompt_len(

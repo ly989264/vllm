@@ -32,6 +32,7 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
+from vllm.v1.metrics.pd_hooks import output as pd_out
 from vllm.v1.metrics.stats import (
     IterationStats,
     LoRARequestStates,
@@ -155,11 +156,13 @@ class RequestState:
         n: int | None = None,
         temperature: float | None = None,
         stream_input: bool = False,
+        pd_identity: dict[str, Any] | None = None,
     ):
         self.request_id = request_id
         self.external_req_id = external_req_id
         self.parent_req = parent_req
         self.request_index = request_index
+        pd_out.init_state(self, request_id, external_req_id, parent_req, request_index, log_stats, pd_identity)
         self.lora_request = lora_request
         self.lora_name = lora_request.lora_name if lora_request is not None else None
         self.output_kind = output_kind
@@ -184,6 +187,7 @@ class RequestState:
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
         self.stats = RequestStateStats(arrival_time=arrival_time) if log_stats else None
+        pd_out.link_stats(self)
 
         # Routed experts accumulation (prompt + sample chunks)
         self.routed_experts_chunks: list[np.ndarray] = []
@@ -281,6 +285,7 @@ class RequestState:
             log_stats=log_stats,
             stream_interval=stream_interval,
             stream_input=request.resumable,
+            pd_identity=request.pd_identity or {},
         )
 
     def make_request_output(
@@ -495,6 +500,7 @@ class OutputProcessor:
 
         for _, state in self.request_states.items():
             assert state.queue is not None
+            self._emit_request_terminal(state, "error", error_type=type(e).__name__)
             state.queue.put(e)
 
     def abort_requests(self, request_ids: Iterable[str], internal: bool) -> list[str]:
@@ -533,6 +539,7 @@ class OutputProcessor:
         for request_id in internal_req_ids:
             req_state = self.request_states.pop(request_id, None)
             if req_state is not None:
+                self._emit_request_terminal(req_state, "abort")
                 self.lora_states.request_finished(request_id, req_state.lora_name)
                 request_ids_to_abort.append(request_id)
                 # Produce final abort output.
@@ -586,6 +593,7 @@ class OutputProcessor:
             stream_interval=self.stream_interval,
         )
         self.request_states[request_id] = req_state
+        pd_out.link_engine_request(request_id, req_state, parent_req, request_index)
         if parent_req:
             self.parent_requests[parent_req.request_id] = parent_req
 
@@ -601,6 +609,7 @@ class OutputProcessor:
             # Final request - just mark completion, don't add its dummy tokens.
             if req_state.input_chunk_queue is None:
                 # Engine already finished - emit final output and clean up.
+                self._emit_request_terminal(req_state, "stream_finished")
                 self._finish_request(req_state)
                 if req_state.queue is not None:
                     # Emit a final output with finished=True
@@ -669,6 +678,7 @@ class OutputProcessor:
             )
 
             new_token_ids = engine_core_output.new_token_ids
+            pd_out.first_output(req_state, new_token_ids)
             pooling_output = engine_core_output.pooling_output
             finish_reason = engine_core_output.finish_reason
             stop_reason = engine_core_output.stop_reason
@@ -700,9 +710,10 @@ class OutputProcessor:
                         engine_core_output.new_sampling_mask
                     )
                 # 2) Detokenize the token ids into text and perform stop checks.
-                stop_string = req_state.detokenizer.update(
-                    new_token_ids, finish_reason == FinishReason.STOP
-                )
+                with pd_out.detokenize_span(req_state, engine_core_output, new_token_ids):
+                    stop_string = req_state.detokenizer.update(
+                        new_token_ids, finish_reason == FinishReason.STOP
+                    )
                 if stop_string:
                     finish_reason = FinishReason.STOP
                     stop_reason = stop_string
@@ -739,23 +750,47 @@ class OutputProcessor:
                     else:
                         req_state.input_chunk_queue = None
                 else:
-                    self._finish_request(req_state)
-                    if not engine_core_output.finished:
-                        # If req not finished in EngineCore, but Detokenizer
-                        # detected stop string, abort needed in EngineCore.
-                        reqs_to_abort.append(req_id)
-
-                    # Track per-request stats
-                    self._update_stats_from_finished(
-                        req_state, finish_reason, iteration_stats
+                    self._emit_request_terminal(
+                        req_state, str(finish_reason), finish=False
                     )
-                    if self.tracing_enabled:
-                        self.do_tracing(engine_core_output, req_state, iteration_stats)
+                    try:
+                        self._finish_request(req_state)
+                        if not engine_core_output.finished:
+                            # Detokenizer stop strings can finish before EngineCore.
+                            reqs_to_abort.append(req_id)
+
+                        # Keep official statistics at their original terminal endpoint.
+                        self._update_stats_from_finished(
+                            req_state, finish_reason, iteration_stats
+                        )
+                        if self.tracing_enabled:
+                            self.do_tracing(
+                                engine_core_output, req_state, iteration_stats
+                            )
+                    except BaseException as exc:
+                        pd_out.terminal_failed(req_state, exc)
+                        raise
+                    finally:
+                        self._finish_pd_request(req_state)
 
         return OutputProcessorOutput(
             request_outputs=request_outputs,
             reqs_to_abort=reqs_to_abort,
         )
+
+    @staticmethod
+    def _emit_request_terminal(
+        req_state: RequestState,
+        status: str,
+        error_type: str | None = None,
+        *,
+        finish: bool = True,
+    ) -> None:
+        pd_out.emit_request_terminal(req_state, status, error_type, finish=finish)
+
+    @staticmethod
+    def _finish_pd_request(req_state: RequestState) -> None:
+        pd_out.finish_request(req_state)
 
     def _finish_request(self, req_state: RequestState) -> None:
         req_id = req_state.request_id

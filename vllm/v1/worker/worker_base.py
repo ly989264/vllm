@@ -21,6 +21,8 @@ from vllm.v1.attention.backends.utils import (
     record_kv_cache_layout,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.metrics import pd_diagnostics as diag
+from vllm.v1.metrics.pd_hooks import worker as pd_worker
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -34,6 +36,13 @@ else:
 logger = init_logger(__name__)
 
 _R = TypeVar("_R")
+
+
+# Names that gpu/model_runner.py and vllm-ascend import from this module.
+pd_claim_finish = pd_worker.pd_claim_finish
+pd_release_claims = pd_worker.pd_release_claims
+pd_execution = pd_worker.pd_execution
+pd_sample = pd_worker.pd_sample
 
 
 class CompilationTimes(NamedTuple):
@@ -353,6 +362,9 @@ class WorkerWrapperBase:
         with set_current_vllm_config(self.vllm_config):
             # To make vLLM config available during device initialization
             self.worker.init_device()  # type: ignore
+        pd_worker._pd_startup_log_runner(self.worker)
+        diag.log_diag_level(logger, "worker")
+        diag.decide_kv_load_submit(self.vllm_config)
 
     def __getattr__(self, attr: str):
         return getattr(self.worker, attr)
@@ -370,9 +382,16 @@ class WorkerWrapperBase:
     def execute_model(
         self, scheduler_output: SchedulerOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        self._apply_mm_cache(scheduler_output)
+        with pd_worker.wrapper_execute(self, scheduler_output) as context:
+            self._apply_mm_cache(scheduler_output)
+            output = self.worker.execute_model(scheduler_output)
+        pd_worker._pd_startup_log_timing(self.worker, context, scheduler_output)
+        return output
 
-        return self.worker.execute_model(scheduler_output)
+    def sample_tokens(
+        self, grammar_output: GrammarOutput, *args: Any, **kwargs: Any
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        return pd_worker.wrapper_sample(self, grammar_output, *args, **kwargs)
 
     def reset_mm_cache(self) -> None:
         mm_receiver_cache = self.mm_receiver_cache

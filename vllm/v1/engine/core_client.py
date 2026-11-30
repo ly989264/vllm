@@ -64,6 +64,7 @@ from vllm.v1.fault_tolerance.utils import (
     FaultToleranceRequest,
     FaultToleranceResult,
 )
+from vllm.v1.metrics.pd_hooks import frontend as pd_front
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 
@@ -1185,7 +1186,10 @@ class AsyncMPClient(MPClient):
             engine = self.core_engine
 
         message = (request_type.value, *self.encoder.encode(request))
-        return self._send_input_message(message, engine)
+        future = self._send_input_message(message, engine)
+        if request_type == EngineCoreRequestType.ADD:
+            pd_front.watch_add_request_send(future)
+        return future
 
     def _send_input_message(
         self, message: tuple[bytestr, ...], engine: EngineIdentity

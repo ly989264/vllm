@@ -52,6 +52,9 @@ from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollec
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
+from vllm.v1.metrics import pd_diagnostics as diag
+from vllm.v1.metrics.pd_hooks import frontend as pd_front
+from vllm.v1.metrics.pd_hooks.frontend import api_submission as _api_submission
 from vllm.v1.metrics.loggers import (
     StatLoggerFactory,
     StatLoggerManager,
@@ -378,131 +381,159 @@ class AsyncLLM(EngineClient):
         reasoning_parser_kwargs: dict[str, Any] | None = None,
     ) -> RequestOutputCollector:
         """Add new request to the AsyncLLM."""
+        with _api_submission(request_id) as submission:
+            if self.errored:
+                raise EngineDeadError()
 
-        if self.errored:
-            raise EngineDeadError()
+            is_pooling = isinstance(params, PoolingParams)
 
-        is_pooling = isinstance(params, PoolingParams)
+            if (
+                self.vllm_config.cache_config.kv_sharing_fast_prefill
+                and not is_pooling
+                and params.prompt_logprobs
+            ):
+                raise VLLMValidationError(
+                    "--kv-sharing-fast-prefill produces incorrect logprobs for "
+                    "prompt tokens, please disable it when the requests need "
+                    "prompt logprobs"
+                )
 
-        if (
-            self.vllm_config.cache_config.kv_sharing_fast_prefill
-            and not is_pooling
-            and params.prompt_logprobs
-        ):
-            raise VLLMValidationError(
-                "--kv-sharing-fast-prefill produces incorrect logprobs for "
-                "prompt tokens, please disable it when the requests need "
-                "prompt logprobs"
-            )
+            if isinstance(params, SamplingParams) and params.n > 1:
+                # TODO (NickLucche) Batch check admission check for all n requests
+                self.check_admission(params.n, request_id)
 
-        if isinstance(params, SamplingParams) and params.n > 1:
-            # TODO (NickLucche) Batch check admission check for all n requests
-            self.check_admission(params.n, request_id)
+            if isinstance(prompt, AsyncGenerator):
+                if reasoning_ended is not None or reasoning_parser_kwargs is not None:
+                    raise NotImplementedError
 
-        if isinstance(prompt, AsyncGenerator):
-            if reasoning_ended is not None or reasoning_parser_kwargs is not None:
-                raise NotImplementedError
+                # Streaming input case.
+                return await self._add_streaming_input_request(
+                    request_id,
+                    prompt,
+                    params,
+                    arrival_time,
+                    lora_request,
+                    tokenization_kwargs,
+                    trace_headers,
+                    priority,
+                    data_parallel_rank,
+                    session_id,
+                )
 
-            # Streaming input case.
-            return await self._add_streaming_input_request(
-                request_id,
-                prompt,
-                params,
-                arrival_time,
-                lora_request,
-                tokenization_kwargs,
-                trace_headers,
-                priority,
-                data_parallel_rank,
-                session_id,
-            )
-
-        # Convert Input --> Request.
-        if isinstance(prompt, EngineCoreRequest):
-            logger.warning_once(
-                "Passing EngineCoreRequest to AsyncLLM.generate() and .add_requests() "
-                "is deprecated and will be removed in the future. You should "
-                "instead pass the outputs of Renderer.render_cmpl() or "
-                "Renderer.render_chat()."
-            )
-
-            request = prompt
-            if request_id != request.request_id:
+            # Convert Input --> Request.
+            if isinstance(prompt, EngineCoreRequest):
                 logger.warning_once(
-                    "AsyncLLM.add_request() was passed a request_id parameter that "
-                    "does not match the EngineCoreRequest.request_id attribute. The "
-                    "latter will be used, and the former will be ignored."
+                    "Passing EngineCoreRequest to AsyncLLM.generate() and .add_requests() "
+                    "is deprecated and will be removed in the future. You should "
+                    "instead pass the outputs of Renderer.render_cmpl() or "
+                    "Renderer.render_chat()."
                 )
-        else:
-            if isinstance(prompt, dict) and "type" in prompt:
-                # Rendered EngineInput; no blocking preprocessing needed.
-                request = self.input_processor.process_inputs(
-                    request_id,
-                    prompt,
-                    params,
-                    supported_tasks=await self.get_supported_tasks(),
-                    arrival_time=arrival_time,
-                    lora_request=lora_request,
-                    tokenization_kwargs=tokenization_kwargs,
-                    trace_headers=trace_headers,
-                    priority=priority,
-                    data_parallel_rank=data_parallel_rank,
-                    session_id=session_id,
-                )
+
+                request = prompt
+                request.pd_identity = pd_front.submission_identity(submission)
+                if request_id != request.request_id:
+                    logger.warning_once(
+                        "AsyncLLM.add_request() was passed a request_id parameter that "
+                        "does not match the EngineCoreRequest.request_id attribute. The "
+                        "latter will be used, and the former will be ignored."
+                    )
             else:
-                # Raw prompts require tokenization and possibly multimodal
-                # processing, which must not block the event loop.
-                request = await self.input_processor.process_inputs_async(
-                    request_id,
-                    prompt,
-                    params,
-                    supported_tasks=await self.get_supported_tasks(),
-                    arrival_time=arrival_time,
-                    lora_request=lora_request,
-                    tokenization_kwargs=tokenization_kwargs,
-                    trace_headers=trace_headers,
-                    priority=priority,
-                    data_parallel_rank=data_parallel_rank,
-                    session_id=session_id,
+                if isinstance(prompt, dict) and "type" in prompt:
+                    # Rendered EngineInput; no blocking preprocessing needed.
+                    request = self.input_processor.process_inputs(
+                        request_id,
+                        prompt,
+                        params,
+                        supported_tasks=await self.get_supported_tasks(),
+                        arrival_time=arrival_time,
+                        lora_request=lora_request,
+                        tokenization_kwargs=tokenization_kwargs,
+                        trace_headers=trace_headers,
+                        priority=priority,
+                        data_parallel_rank=data_parallel_rank,
+                        session_id=session_id,
+                    )
+                else:
+                    # Raw prompts require tokenization and possibly multimodal
+                    # processing, which must not block the event loop.
+                    request = await self.input_processor.process_inputs_async(
+                        request_id,
+                        prompt,
+                        params,
+                        supported_tasks=await self.get_supported_tasks(),
+                        arrival_time=arrival_time,
+                        lora_request=lora_request,
+                        tokenization_kwargs=tokenization_kwargs,
+                        trace_headers=trace_headers,
+                        priority=priority,
+                        data_parallel_rank=data_parallel_rank,
+                        session_id=session_id,
+                    )
+                prompt_text, _, _ = extract_prompt_components(self.model_config, prompt)
+
+            if reasoning_ended is not None:
+                request.reasoning_ended = reasoning_ended
+            if reasoning_parser_kwargs is not None:
+                request.reasoning_parser_kwargs = reasoning_parser_kwargs
+
+            self.input_processor.assign_request_id(request)
+
+            # We start the output_handler on the first call to add_request() so
+            # we can call __init__ before the event loop, which enables us
+            # to handle startup failure gracefully in the OpenAI server.
+            self._run_output_handler()
+
+            # Create a new output collector for the request.
+            queue = RequestOutputCollector(params.output_kind, request.request_id)
+
+            # Use cloned params that may have been updated in process_inputs()
+            params = request.params
+
+            if is_pooling or params.n == 1:
+                await self._add_request(
+                    request, prompt_text, None, 0, queue, owner=submission
                 )
-            prompt_text, _, _ = extract_prompt_components(self.model_config, prompt)
+                return queue
 
-        if reasoning_ended is not None:
-            request.reasoning_ended = reasoning_ended
-        if reasoning_parser_kwargs is not None:
-            request.reasoning_parser_kwargs = reasoning_parser_kwargs
+            parent_params = params
+            assert isinstance(parent_params, SamplingParams)
 
-        self.input_processor.assign_request_id(request)
-
-        # We start the output_handler on the first call to add_request() so
-        # we can call __init__ before the event loop, which enables us
-        # to handle startup failure gracefully in the OpenAI server.
-        self._run_output_handler()
-
-        # Create a new output collector for the request.
-        queue = RequestOutputCollector(params.output_kind, request.request_id)
-
-        # Use cloned params that may have been updated in process_inputs()
-        params = request.params
-
-        if is_pooling or params.n == 1:
-            await self._add_request(request, prompt_text, None, 0, queue)
+            # Fan out child requests (for n>1).
+            parent_request = ParentRequest(request)
+            accounted: dict[str, int] = {}
+            try:
+                for idx in range(parent_params.n):
+                    request_id, child_params = parent_request.get_child_info(idx)
+                    child_request = (
+                        request if idx == parent_params.n - 1 else copy(request)
+                    )
+                    child_request.request_id = request_id
+                    child_request.sampling_params = child_params
+                    child_request.pd_identity = pd_front.child_identity(request, parent_request, idx)
+                    pd_front.link_child(submission, request_id, parent_request, child_request, idx)
+                    # Each child through _add_request, as in v0.30.0: register, then send.
+                    await self._add_request(
+                        child_request,
+                        prompt_text,
+                        parent_request,
+                        idx,
+                        queue,
+                        owner=submission,
+                        accounted=accounted,
+                    )
+            except BaseException as exc:
+                self._record_pd_failure(parent_request.request_id, exc)
+                raise
             return queue
 
-        parent_params = params
-        assert isinstance(parent_params, SamplingParams)
-
-        # Fan out child requests (for n>1).
-        parent_request = ParentRequest(request)
-        for idx in range(parent_params.n):
-            request_id, child_params = parent_request.get_child_info(idx)
-            child_request = request if idx == parent_params.n - 1 else copy(request)
-            child_request.request_id = request_id
-            child_request.sampling_params = child_params
-            await self._add_request(
-                child_request, prompt_text, parent_request, idx, queue
-            )
-        return queue
+    async def _send_engine_request(
+        self,
+        request: EngineCoreRequest,
+        owner: diag.Batch | None,
+        *,
+        accounted: dict[str, int] | None = None,
+    ) -> None:
+        await pd_front.send_engine_request(self, request, owner, accounted=accounted)
 
     async def _add_request(
         self,
@@ -511,7 +542,11 @@ class AsyncLLM(EngineClient):
         parent_req: ParentRequest | None,
         index: int,
         queue: RequestOutputCollector,
+        *,
+        owner: diag.Batch | None = None,
+        accounted: dict[str, int] | None = None,
     ):
+        pd_front.default_tokenization(request, parent_req)
         if parent_req is None and not self.output_processor.has_request(
             request.request_id
         ):
@@ -521,7 +556,12 @@ class AsyncLLM(EngineClient):
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
 
         # Add the EngineCoreRequest to EngineCore (separate process).
-        await self.engine_core.add_request_async(request)
+        try:
+            await self._send_engine_request(request, owner, accounted=accounted)
+        except BaseException as exc:
+            if parent_req is None:
+                self._record_pd_failure(request.request_id, exc)
+            raise
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)
@@ -570,43 +610,53 @@ class AsyncLLM(EngineClient):
         queue = RequestOutputCollector(sampling_params.output_kind, internal_req_id)
 
         async def handle_inputs():
-            cancelled = False
-            try:
-                async for input_chunk in input_stream:
-                    sp = input_chunk.sampling_params
-                    if sp:
-                        self._validate_streaming_input_sampling_params(sp)
-                    else:
-                        sp = sampling_params
-                    # TODO(nick): Avoid re-validating reused sampling parameters
-                    req = self.input_processor.process_inputs(
-                        request_id=internal_req_id,
-                        prompt=input_chunk.prompt,
-                        params=sp,
-                        resumable=True,
-                        **inputs,  # type: ignore[arg-type]
-                    )
-                    req.external_req_id = request_id
-                    if req.prompt_embeds is not None:
-                        raise VLLMValidationError(
-                            "prompt_embeds not supported for streaming inputs"
+            with _api_submission(request_id, stream_input=True) as input_batch:
+                cancelled = False
+                try:
+                    async for input_chunk in input_stream:
+                        sp = input_chunk.sampling_params
+                        if sp:
+                            self._validate_streaming_input_sampling_params(sp)
+                        else:
+                            sp = sampling_params
+                        # TODO(nick): Avoid re-validating reused sampling parameters
+                        req = self.input_processor.process_inputs(
+                            request_id=internal_req_id,
+                            prompt=input_chunk.prompt,
+                            params=sp,
+                            resumable=True,
+                            **inputs,  # type: ignore[arg-type]
                         )
-                    prompt_text, _, _ = extract_prompt_components(
-                        self.model_config, input_chunk.prompt
-                    )
-                    await self._add_request(req, prompt_text, None, 0, queue)
-            except (asyncio.CancelledError, GeneratorExit):
-                cancelled = True
-            except Exception as error:
-                # Wrap in InputStreamError so generate() can propagate it
-                # without wrapping in EngineGenerateError.
-                queue.put(InputStreamError(error))
-            finally:
-                queue._input_stream_task = None
-                if not cancelled:
-                    # Send empty final request to indicate that inputs have
-                    # finished. Don't send if cancelled (session was aborted).
-                    await self._add_request(final_req, None, None, 0, queue)
+                        req.external_req_id = request_id
+                        if req.prompt_embeds is not None:
+                            raise VLLMValidationError(
+                                "prompt_embeds not supported for streaming inputs"
+                            )
+                        prompt_text, _, _ = extract_prompt_components(
+                            self.model_config, input_chunk.prompt
+                        )
+                        await self._add_request(
+                            req, prompt_text, None, 0, queue, owner=input_batch
+                        )
+                except (asyncio.CancelledError, GeneratorExit) as error:
+                    cancelled = True
+                    pd_front.input_failed(input_batch, "cancelled", error)
+                except Exception as error:
+                    # Wrap in InputStreamError so generate() can propagate it
+                    # without wrapping in EngineGenerateError.
+                    queue.put(InputStreamError(error))
+                    pd_front.input_failed(input_batch, "error", error)
+                finally:
+                    queue._input_stream_task = None
+                    if not cancelled:
+                        # Send empty final request to indicate that inputs have
+                        # finished. Don't send if cancelled (session was aborted).
+                        # The final signal has no tokenizer; its earlier
+                        # validation time must not charge stream-input waits.
+                        final_req.pd_tokenization = None
+                        await self._add_request(
+                            final_req, None, None, 0, queue, owner=input_batch
+                        )
 
         # Ensure output handler is running.
         self._run_output_handler()
@@ -715,8 +765,9 @@ class AsyncLLM(EngineClient):
         # If the request is disconnected by the client, generate()
         # is cancelled or the generator is garbage collected. So,
         # we abort the request if we end up here.
-        except (asyncio.CancelledError, GeneratorExit):
+        except (asyncio.CancelledError, GeneratorExit) as exc:
             if q is not None:
+                self._record_pd_failure(q.request_id, exc)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 logger.info("Request %s aborted.", request_id)
@@ -737,6 +788,7 @@ class AsyncLLM(EngineClient):
         # Error from input stream generator - propagate directly.
         except InputStreamError as e:
             if q is not None:
+                self._record_pd_failure(q.request_id, e.cause)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 logger.info("Request %s failed (input error): %s.", request_id, e)
@@ -745,6 +797,7 @@ class AsyncLLM(EngineClient):
         # Unexpected error in the generate() task (possibly recoverable).
         except Exception as e:
             if q is not None:
+                self._record_pd_failure(q.request_id, e)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 try:
@@ -843,7 +896,12 @@ class AsyncLLM(EngineClient):
                 logger.exception("AsyncLLM output_handler failed.")
                 output_processor.propagate_error(e)
 
-        self.output_handler = asyncio.create_task(output_handler())
+        # The first caller does not own this long-lived shared task.
+        with diag.collect(None), diag.scope(**dict.fromkeys(diag.current())):
+            self.output_handler = asyncio.create_task(output_handler())
+
+    def _record_pd_failure(self, request_id: str, error: BaseException) -> None:
+        pd_front.record_failure(self, request_id, error)
 
     async def abort(
         self, request_id: str | Iterable[str], internal: bool = False
@@ -992,8 +1050,9 @@ class AsyncLLM(EngineClient):
 
         # If the request is disconnected by the client, generate()
         # is cancelled. So, we abort the request if we end up here.
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             if q is not None:
+                self._record_pd_failure(q.request_id, exc)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 logger.info("Request %s aborted.", request_id)
@@ -1014,6 +1073,7 @@ class AsyncLLM(EngineClient):
         # Unexpected error in the generate() task (possibly recoverable).
         except Exception as e:
             if q is not None:
+                self._record_pd_failure(q.request_id, e)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 logger.info("Request %s failed.", request_id)

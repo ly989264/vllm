@@ -20,6 +20,7 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     FinishReason,
 )
+from vllm.v1.metrics.pd_hooks import request as pd_req
 from vllm.v1.metrics.stats import PrefillStats, RequestSpecDecodeMetrics
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.utils import ConstantList
@@ -78,6 +79,7 @@ class Request:
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
+        pd_identity: dict[str, Any] | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -216,6 +218,8 @@ class Request:
         # add_request, then observed each verify step); stays None otherwise.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
+        pd_req.init_fields(self, pd_identity)
+
         self.block_hashes: list[BlockHash] = []
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
@@ -260,6 +264,7 @@ class Request:
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
+            pd_identity=request.pd_identity,
         )
 
     def append_output_token_ids(
@@ -278,7 +283,8 @@ class Request:
     def update_block_hashes(self) -> None:
         """Compute block hashes for any new full blocks and append them."""
         if self._block_hasher is not None:
-            self.block_hashes.extend(self._block_hasher(self))
+            with pd_req.hash_span(self):
+                self.block_hashes.extend(self._block_hasher(self))
 
     @property
     def use_structured_output(self) -> bool:
@@ -326,6 +332,27 @@ class Request:
     def get_num_encoder_embeds(self, input_id: int) -> int:
         assert input_id < len(self.mm_features)
         return self.mm_features[input_id].mm_position.get_num_embeds()
+
+    def pd_kv_ready_transition(
+        self,
+        event: str,
+        *,
+        now_ns: int | None = None,
+        execution_id: str | None = None,
+        load_failed: bool = False,
+        waiting_for_kv: bool = False,
+    ) -> None:
+        pd_req.kv_ready_transition(
+            self, event, now_ns=now_ns, execution_id=execution_id,
+            load_failed=load_failed, waiting_for_kv=waiting_for_kv)
+
+    def pd_queue_transition(
+        self,
+        transition: str,
+        *,
+        completion: str | None = None,
+    ) -> None:
+        pd_req.queue_transition(self, transition, completion=completion)
 
     def record_event(
         self,

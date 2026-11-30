@@ -44,6 +44,8 @@ from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.torch_utils import set_default_torch_num_threads
+from vllm.v1.metrics import pd_diagnostics as diag
+from vllm.v1.metrics.pd_hooks import render as pd_render
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
 from .embed_utils import safe_load_prompt_embeds
@@ -590,11 +592,14 @@ class BaseRenderer(ABC, Generic[_T]):
         if want_offsets:
             kwargs = {**kwargs, "return_offsets_mapping": True}
         encoding = tokenizer(prompt["prompt"], **kwargs)
-        return self._build_tokens_prompt(
+        boundary = pd_render.tokenizer_boundary()
+        result = self._build_tokens_prompt(
             encoding["input_ids"],
             prompt,
             offset_mapping=encoding["offset_mapping"] if want_offsets else None,
         )
+        result["pd_tokenization"] = boundary
+        return result
 
     def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
         tokenizer = self.get_tokenizer()
@@ -638,8 +643,12 @@ class BaseRenderer(ABC, Generic[_T]):
                 self.tokenizer, prompt["prompt"]
             )
             prompt = params.apply_pre_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
-            prompt = self._tokenize_prompt(prompt, params)
+            with diag.span("tokenize", source="tokenizer_sync") as timing:
+                prompt = self._tokenize_prompt(prompt, params)
+                timing["num_output_tokens"] = len(prompt["prompt_token_ids"])
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
+        else:
+            prompt = pd_render.tokenize_skipped(prompt)
 
         if params.needs_detokenization and "prompt" not in prompt:
             if "prompt_token_ids" not in prompt:
@@ -678,8 +687,12 @@ class BaseRenderer(ABC, Generic[_T]):
                 self.tokenizer, prompt["prompt"]
             )
             prompt = params.apply_pre_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
-            prompt = await self._tokenize_prompt_async(prompt, params)
+            with diag.span("tokenize", source="tokenizer_async_await") as timing:
+                prompt = await self._tokenize_prompt_async(prompt, params)
+                timing["num_output_tokens"] = len(prompt["prompt_token_ids"])
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
+        else:
+            prompt = pd_render.tokenize_skipped(prompt)
 
         if params.needs_detokenization and "prompt" not in prompt:
             if "prompt_token_ids" not in prompt:
@@ -1064,6 +1077,10 @@ class BaseRenderer(ABC, Generic[_T]):
             skip_decoder_start_token=self._get_skip_decoder_start_token(),
         )
 
+    @staticmethod
+    def _pd_tokenization_boundary(prompt: TokPrompt) -> dict[str, Any]:
+        return pd_render.tokenization_boundary(prompt)
+
     def process_for_engine(
         self,
         prompt: TokPrompt,
@@ -1078,6 +1095,7 @@ class BaseRenderer(ABC, Generic[_T]):
             engine_input = self._process_singleton(prompt, skip_mm_cache=skip_mm_cache)
 
         engine_input["arrival_time"] = arrival_time
+        engine_input["pd_tokenization"] = self._pd_tokenization_boundary(prompt)
 
         return engine_input
 
@@ -1100,6 +1118,7 @@ class BaseRenderer(ABC, Generic[_T]):
             )
 
         engine_input["arrival_time"] = arrival_time
+        engine_input["pd_tokenization"] = self._pd_tokenization_boundary(prompt)
 
         return engine_input
 
@@ -1117,7 +1136,8 @@ class BaseRenderer(ABC, Generic[_T]):
         if tok_params is None:
             tok_params = self.default_cmpl_tok_params
 
-        dict_prompts = self.render_prompts(prompts)
+        with diag.span("render", source="render_prompts", num_inputs=len(prompts)):
+            dict_prompts = self.render_prompts(prompts)
         tok_prompts = self.tokenize_prompts(dict_prompts, tok_params)
 
         self._apply_prompt_extras(tok_prompts, prompt_extras)
@@ -1140,7 +1160,10 @@ class BaseRenderer(ABC, Generic[_T]):
         if tok_params is None:
             tok_params = self.default_cmpl_tok_params
 
-        dict_prompts = await self.render_prompts_async(prompts)
+        with diag.span(
+            "render", source="render_prompts_async", num_inputs=len(prompts)
+        ):
+            dict_prompts = await self.render_prompts_async(prompts)
         tok_prompts = await self.tokenize_prompts_async(dict_prompts, tok_params)
 
         self._apply_prompt_extras(tok_prompts, prompt_extras)
@@ -1168,10 +1191,13 @@ class BaseRenderer(ABC, Generic[_T]):
         if tok_params is None:
             tok_params = self.default_chat_tok_params
 
-        rendered = [
-            self.render_messages(conversation, chat_params)
-            for conversation in conversations
-        ]
+        with diag.span(
+            "render", source="render_messages", num_inputs=len(conversations)
+        ):
+            rendered = [
+                self.render_messages(conversation, chat_params)
+                for conversation in conversations
+            ]
 
         out_conversations = list[list["ConversationMessage"]]()
         dict_prompts = list[DictPrompt]()
@@ -1213,9 +1239,12 @@ class BaseRenderer(ABC, Generic[_T]):
 
         out_conversations = list[list["ConversationMessage"]]()
         dict_prompts = list[DictPrompt]()
-        for conv, prompt in await asyncio.gather(*rendered):
-            out_conversations.append(conv)
-            dict_prompts.append(prompt)
+        with diag.span(
+            "render", source="render_messages_async", num_inputs=len(conversations)
+        ):
+            for conv, prompt in await asyncio.gather(*rendered):
+                out_conversations.append(conv)
+                dict_prompts.append(prompt)
 
         tok_prompts = await self.tokenize_prompts_async(dict_prompts, tok_params)
 
