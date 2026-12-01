@@ -182,6 +182,7 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -1551,12 +1552,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampler_output = None
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
-            sampler_output = self.sampler(logits, input_batch)
+            sampler_output = pd_hooks.worker.sampling("sampler", self.sampler)(logits, input_batch)
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
-            sampler_output = self.rejection_sampler(
+            sampler_output = pd_hooks.worker.sampling("rejection", self.rejection_sampler)(
                 logits,
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
@@ -1628,6 +1629,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    @pd_hooks.worker.pd_execution
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -1906,7 +1908,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 **connector_kwargs, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            model_output = pd_hooks.worker.forward("full_graph", self.cudagraph_manager.run_fullgraph)(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -1932,7 +1934,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_connector.pre_forward(**connector_kwargs)
                 if ubatch_state is not None:
                     assert self.ubatch_runner is not None
-                    model_output = self.ubatch_runner.run(
+                    model_output = pd_hooks.worker.forward("ubatch", self.ubatch_runner.run)(
                         self.model, model_inputs, ubatch_state
                     )
                 elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
@@ -1940,12 +1942,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # cudagraph, chosen inside run_pw_graph). cg_mode is only
                     # PIECEWISE after the cudagraph manager exists.
                     assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
+                    model_output = pd_hooks.worker.forward("piecewise_graph", self.cudagraph_manager.run_pw_graph)(
                         self.model, model_inputs
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    model_output = pd_hooks.worker.forward("eager", self.model)(**model_inputs)
 
         self.kv_connector.finish_forward()
 
@@ -1994,6 +1996,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
+    @pd_hooks.worker.pd_sample
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> AsyncOutput | ModelRunnerOutput | None:

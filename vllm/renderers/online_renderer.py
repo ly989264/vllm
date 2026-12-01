@@ -65,6 +65,7 @@ from vllm.utils.mistral import is_mistral_tokenizer, is_mistral_tool_parser
 from vllm.utils.mistral import mt as _mt
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 if TYPE_CHECKING:
     from vllm.entrypoints.mcp.tool_server import ToolServer
@@ -491,6 +492,7 @@ class OnlineRenderer:
         """Build Harmony (GPT-OSS) messages and engine prompt from a chat request."""
         reuse_ids = _reused_prompt_token_ids(request)
         if reuse_ids:
+            pd_hooks.render.reused_prompt_skipped(reuse_ids)
             # Decode-side token reuse: feed the forwarded ids straight to the
             # engine. Harmony has no adjust_request hook to preserve.
             engine_input = tokens_input(reuse_ids, cache_salt=request.cache_salt)
@@ -530,8 +532,9 @@ class OnlineRenderer:
         messages.extend(parse_chat_inputs_to_harmony_messages(chat_messages))
 
         # Render prompt token ids.
-        prompt_token_ids = render_for_completion(messages)
+        prompt_token_ids = pd_hooks.render.harmony_render(render_for_completion, messages)
         engine_input = tokens_input(prompt_token_ids, cache_salt=request.cache_salt)
+        pd_hooks.render.harmony_rendered_boundary(engine_input)
 
         return messages, [engine_input]
 
@@ -683,6 +686,7 @@ class OnlineRenderer:
 
         reuse_ids = _reused_prompt_token_ids(request)
         if reuse_ids:
+            pd_hooks.render.reused_prompt_skipped(reuse_ids)
             # Decode-side token reuse: feed the forwarded ids straight to the
             # engine, skipping templating and tokenization. ``messages`` are not
             # tokenized, so conversation is empty. The adjust_request tail below
