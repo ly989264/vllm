@@ -157,6 +157,12 @@ class EngineCoreRequest(
 
     session_id: str | None = None
 
+    # Explicit frontend observation identity survives process transport/fanout.
+    pd_identity: dict[str, Any] | None = None
+
+    # Frontend timing evidence; only comparable within its saved clock domain.
+    pd_tokenization: dict[str, Any] | None = None
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""
@@ -232,6 +238,10 @@ class EngineCoreOutput(
     # Per-request spec-decode acceptance; attached only on the final output.
     # Appended last so `array_like` positional serialization stays compatible.
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+
+    # Diagnostic ownership from the actual completed execution. Keep appended
+    # defaults for array_like compatibility, including pre-execution errors.
+    pd_execution_id: str | None = None
 
     @property
     def finished(self) -> bool:
