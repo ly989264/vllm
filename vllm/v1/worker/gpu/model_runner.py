@@ -188,6 +188,7 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -1607,12 +1608,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # before computing the partial-vocab logits, so that the all-to-all
             # produces full-vocab logits for just the locally-owned requests.
             sample_hidden_states = hidden_states[sorted_logits_indices]
-            local_logits = self.model.compute_logits_local(sample_hidden_states)
+            local_logits = pd_hooks.worker.device_stage(self, "lm_head", self.model.compute_logits_local)(sample_hidden_states)
             logits = all_to_all_logits(local_logits, shard_metadata)
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
-            logits = self.model.compute_logits(sample_hidden_states)
+            logits = pd_hooks.worker.device_stage(self, "lm_head", self.model.compute_logits)(sample_hidden_states)
 
         invalid_drafts = None
         # A diffusion prefill has no logit rows even when a bitmask row
@@ -1639,12 +1640,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampler_output = None
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
-            sampler_output = self.sampler(logits, input_batch)
+            sampler_output = pd_hooks.worker.sampling("sampler", self.sampler, self)(logits, input_batch)
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
-            sampler_output = self.rejection_sampler(
+            sampler_output = pd_hooks.worker.sampling("rejection", self.rejection_sampler, self)(
                 logits,
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
@@ -1716,6 +1717,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    @pd_hooks.worker.pd_execution
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -1727,6 +1729,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        pd_hooks.worker.stage_begin(self, "prepare_inputs")
         if not dummy_run:
             # Update the request states.
             self.update_pp_decode_requests()
@@ -1992,6 +1995,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
+        pd_hooks.worker.stage_end(self)
         self.step_timing.forward_start()
 
         # Run model.
@@ -2003,7 +2007,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            model_output = pd_hooks.worker.forward("full_graph", self.cudagraph_manager.run_fullgraph, self)(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -2028,7 +2032,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_connector.pre_forward(scheduler_output, input_batch)
                 if ubatch_state is not None:
                     assert self.ubatch_runner is not None
-                    model_output = self.ubatch_runner.run(
+                    model_output = pd_hooks.worker.forward("ubatch", self.ubatch_runner.run, self)(
                         self.model, model_inputs, ubatch_state
                     )
                 elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
@@ -2036,12 +2040,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # cudagraph, chosen inside run_pw_graph). cg_mode is only
                     # PIECEWISE after the cudagraph manager exists.
                     assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
+                    model_output = pd_hooks.worker.forward("piecewise_graph", self.cudagraph_manager.run_pw_graph, self)(
                         self.model, model_inputs
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    model_output = pd_hooks.worker.forward("eager", self.model, self)(**model_inputs)
 
         self.kv_connector.finish_forward()
 
@@ -2085,6 +2089,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
+    @pd_hooks.worker.pd_sample
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> AsyncOutput | ModelRunnerOutput | None:
@@ -2236,7 +2241,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.sampler, input_batch.idx_mapping
                 )
             with use_workspace_lane(self._draft_workspace_lane):
-                draft_tokens = self.speculator.propose(
+                draft_tokens = pd_hooks.worker.device_stage(self, "draft", self.speculator.propose)(
                     input_batch,
                     attn_metadata,
                     slot_mappings_by_layer,

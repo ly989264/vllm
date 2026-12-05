@@ -312,6 +312,11 @@ class SchedulerOutput:
     # Kept for out-of-tree schedulers and workers.
     num_common_prefix_blocks: list[int] = field(default_factory=list)
 
+    # Fixed diagnostic wire field. Identity is assigned by the scheduler, never
+    # reconstructed from worker-local counters or request ordering. Last, so a
+    # positional construction keeps the original field order.
+    pd_execution_id: str | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

@@ -69,6 +69,7 @@ from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 AnyFuture: TypeAlias = asyncio.Future[Any] | Future[Any]
 
@@ -1245,7 +1246,7 @@ class AsyncMPClient(MPClient):
             engine = self.core_engine
 
         message = (request_type.value, *self.encoder.encode(request))
-        return self._send_input_message(message, engine)
+        return pd_hooks.frontend.watched_send(request_type == EngineCoreRequestType.ADD, self._send_input_message(message, engine))
 
     def _send_input_message(
         self, message: tuple[bytestr, ...], engine: EngineIdentity

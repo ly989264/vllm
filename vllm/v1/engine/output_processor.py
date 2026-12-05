@@ -43,6 +43,7 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import SamplingMaskLists
 
+from vllm.v1.metrics import pd_hooks
 if TYPE_CHECKING:
     from vllm.v1.engine.admission_control import SharedAdmissionStats
 
@@ -156,12 +157,14 @@ class RequestState:
         n: int | None = None,
         temperature: float | None = None,
         stream_input: bool = False,
+        pd_identity: dict[str, Any] | None = None,
         remote_prefill_cached_tokens: int | None = None,
     ):
         self.request_id = request_id
         self.external_req_id = external_req_id
         self.parent_req = parent_req
         self.request_index = request_index
+        pd_hooks.output.init_state(self, request_id, external_req_id, parent_req, request_index, log_stats, pd_identity)
         self.lora_request = lora_request
         self.lora_name = lora_request.lora_name if lora_request is not None else None
         self.output_kind = output_kind
@@ -187,6 +190,7 @@ class RequestState:
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
         self.stats = RequestStateStats(arrival_time=arrival_time) if log_stats else None
+        pd_hooks.output.link_stats(self)
 
         # Routed experts accumulation (prompt + sample chunks)
         self.routed_experts_chunks: list[np.ndarray] = []
@@ -297,6 +301,7 @@ class RequestState:
             log_stats=log_stats,
             stream_interval=stream_interval,
             stream_input=request.resumable,
+            pd_identity=request.pd_identity or {},
             remote_prefill_cached_tokens=remote_prefill_cached_tokens,
         )
         if state.stats is not None and sampling_params is not None:
@@ -547,6 +552,7 @@ class OutputProcessor:
         """Propagate error to all generate() tasks."""
         for _, state in self.request_states.items():
             assert state.queue is not None
+            pd_hooks.output.emit_request_terminal(state, "error", error_type=type(e).__name__)
             state.queue.put(e)
 
     def abort_requests(self, request_ids: Iterable[str], internal: bool) -> list[str]:
@@ -585,6 +591,7 @@ class OutputProcessor:
         for request_id in internal_req_ids:
             req_state = self.request_states.pop(request_id, None)
             if req_state is not None:
+                pd_hooks.output.emit_request_terminal(req_state, "abort")
                 self.lora_states.request_finished(request_id, req_state.lora_name)
                 request_ids_to_abort.append(request_id)
                 # Produce final abort output.
@@ -638,6 +645,7 @@ class OutputProcessor:
             stream_interval=self.stream_interval,
         )
         self.request_states[request_id] = req_state
+        pd_hooks.output.link_engine_request(request_id, req_state, parent_req, request_index)
         if parent_req:
             self.parent_requests[parent_req.request_id] = parent_req
 
@@ -653,6 +661,7 @@ class OutputProcessor:
             # Final request - just mark completion, don't add its dummy tokens.
             if req_state.input_chunk_queue is None:
                 # Engine already finished - emit final output and clean up.
+                pd_hooks.output.emit_request_terminal(req_state, "stream_finished")
                 self._finish_request(req_state)
                 if req_state.queue is not None:
                     # Emit a final output with finished=True
@@ -678,6 +687,7 @@ class OutputProcessor:
             # Queue the streaming update otherwise.
             req_state.input_chunk_queue.append(update)
 
+    @pd_hooks.output.outputs_scope
     def process_outputs(
         self,
         engine_core_outputs: list[EngineCoreOutput],
@@ -765,7 +775,7 @@ class OutputProcessor:
                     req_state.track_weight_version(weight_version)
                 # 2) Detokenize the token ids into text and perform stop checks.
                 num_prev_tokens = req_state.detokenizer.num_output_tokens()
-                stop_string = req_state.detokenizer.update(
+                stop_string = pd_hooks.output.detokenize(req_state, engine_core_output, req_state.detokenizer.update)(
                     new_token_ids, finish_reason == FinishReason.STOP
                 )
                 if stop_string:
@@ -813,6 +823,7 @@ class OutputProcessor:
                     else:
                         req_state.input_chunk_queue = None
                 else:
+                    pd_hooks.output.begin_terminal(req_state, str(finish_reason))
                     self._finish_request(req_state)
                     if not engine_core_output.finished:
                         # If req not finished in EngineCore, but Detokenizer
@@ -825,6 +836,7 @@ class OutputProcessor:
                     )
                     if self.tracing_enabled:
                         self.do_tracing(engine_core_output, req_state, iteration_stats)
+                    pd_hooks.output.end_terminal(req_state)
 
         return OutputProcessorOutput(
             request_outputs=request_outputs,

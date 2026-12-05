@@ -50,6 +50,7 @@ from vllm.utils.collection_utils import as_list
 from vllm.utils.serial_utils import numpy2base64
 
 logger = init_logger(__name__)
+from vllm.entrypoints.serve.utils import pd_diagnostics as pd_api
 
 
 class OpenAIServingCompletion(GenerateBaseServing):
@@ -261,6 +262,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 request_metadata,
             )
         except asyncio.CancelledError:
+            pd_api.generation_error(asyncio.CancelledError())
             return self.create_error_response("Client disconnected")
 
         # When user requests streaming but we don't stream, we still need to
@@ -495,8 +497,10 @@ class OpenAIServingCompletion(GenerateBaseServing):
             request_metadata.final_usage_info = final_usage_info
 
         except GenerationError as e:
+            pd_api.generation_error(e)
             yield f"data: {self._convert_generation_error_to_streaming_response(e)}\n\n"
         except Exception as e:
+            pd_api.generation_error(e)
             logger.exception("Error in completion stream generator.")
             data = self.create_streaming_error_response(e)
             yield f"data: {data}\n\n"

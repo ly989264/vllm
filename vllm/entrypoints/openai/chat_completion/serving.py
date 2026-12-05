@@ -68,6 +68,7 @@ from vllm.utils.collection_utils import as_list
 from vllm.utils.serial_utils import numpy2base64
 
 logger = init_logger(__name__)
+from vllm.entrypoints.serve.utils import pd_diagnostics as pd_api
 
 
 def _get_mm_token_counts(engine_input: EngineInput) -> dict[str, int]:
@@ -511,6 +512,7 @@ class OpenAIServingChat(GenerateBaseServing):
             else:
                 parsers = [None] * num_choices
         except Exception as e:
+            pd_api.generation_error(e)
             logger.exception("Error in parser creation.")
             data = self.create_streaming_error_response(e)
             yield f"data: {data}\n\n"
@@ -924,8 +926,10 @@ class OpenAIServingChat(GenerateBaseServing):
                     )
 
         except GenerationError as e:
+            pd_api.generation_error(e)
             yield f"data: {self._convert_generation_error_to_streaming_response(e)}\n\n"
         except Exception as e:
+            pd_api.generation_error(e)
             logger.exception("Error in chat completion stream generator.")
             data = self.create_streaming_error_response(e)
             yield f"data: {data}\n\n"
@@ -951,6 +955,7 @@ class OpenAIServingChat(GenerateBaseServing):
             async for res in result_generator:
                 final_res = res
         except asyncio.CancelledError:
+            pd_api.generation_error(asyncio.CancelledError())
             return self.create_error_response("Client disconnected")
 
         if final_res is None:

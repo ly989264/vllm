@@ -36,6 +36,7 @@ from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 
 class InputProcessor:
@@ -82,6 +83,7 @@ class InputProcessor:
         self.process_inputs_async = make_async(
             self.process_inputs, executor=self.renderer._executor
         )
+        self.process_inputs_async = pd_hooks.frontend.with_context_snapshot_of(self)
 
     @property
     def tokenizer(self) -> TokenizerLike | None:
@@ -369,6 +371,7 @@ class InputProcessor:
             )
         else:
             request.request_id = f"{request.external_req_id}-{random_uuid():.8}"
+        pd_hooks.frontend.link_request_id(request)
 
     def process_inputs(
         self,
@@ -551,6 +554,8 @@ class InputProcessor:
             trace_headers=trace_headers,
             resumable=resumable,
             session_id=session_id,
+            pd_tokenization=engine_input.get("pd_tokenization"),
+            pd_identity=pd_hooks.frontend.batch_identity(pd_hooks.diag.current_batch()),
             kv_hints=kv_hints,
         )
 

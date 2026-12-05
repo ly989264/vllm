@@ -29,6 +29,7 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 
 @dataclass
@@ -201,6 +202,8 @@ class KVCacheManager:
             if manager.retains_longer_hit
         )
         self.kv_cache_config = kv_cache_config
+        self._pd_range_depth = 0
+        self.pd_stage_ns: dict[str, int] = {}
 
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
@@ -261,6 +264,7 @@ class KVCacheManager:
             preempted=request.num_preemptions > 0,
         )
 
+    @pd_hooks.scheduler.pd_range("lookup")
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int]:
         """Get the computed (cached) blocks for the request.
         Note that the computed blocks must be full.
@@ -320,6 +324,7 @@ class KVCacheManager:
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
 
+    @pd_hooks.scheduler.pd_range("lookup")
     def get_computed_blocks_for_connector(
         self, request: Request
     ) -> tuple[KVCacheBlocks, int, int, bool]:
@@ -368,6 +373,7 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    @pd_hooks.scheduler.pd_range("alloc")
     def allocate_slots(
         self,
         request: Request,
@@ -617,6 +623,7 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    @pd_hooks.scheduler.pd_range("free")
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted
@@ -628,6 +635,7 @@ class KVCacheManager:
         """
         self.coordinator.free(request.request_id)
 
+    @pd_hooks.scheduler.pd_range("remove_skipped")
     def remove_skipped_blocks(
         self,
         request_id: str,
@@ -648,6 +656,7 @@ class KVCacheManager:
             request_id, processed_computed_tokens, num_prompt_tokens
         )
 
+    @pd_hooks.scheduler.pd_range("detach_for_deferred_free")
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping and return its blocks without
         returning them to the block pool. The caller must eventually free

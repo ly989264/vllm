@@ -67,6 +67,7 @@ from vllm.v1.metrics.prometheus import shutdown_prometheus
 from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 
 class InputStreamError(Exception):
@@ -385,6 +386,7 @@ class AsyncLLM(EngineClient):
 
         return self._supported_tasks
 
+    @pd_hooks.frontend.api_submission_scope
     async def add_request(
         self,
         request_id: str,
@@ -455,6 +457,7 @@ class AsyncLLM(EngineClient):
             )
 
             request = prompt
+            request.pd_identity = pd_hooks.frontend.current_submission_identity()
             if request_id != request.request_id:
                 logger.warning_once(
                     "AsyncLLM.add_request() was passed a request_id parameter that "
@@ -531,12 +534,16 @@ class AsyncLLM(EngineClient):
 
         # Fan out child requests (for n>1).
         parent_request = ParentRequest(request)
+        pd_hooks.frontend.begin_fanout(parent_request)
         child_requests: list[EngineCoreRequest] = []
         for idx in range(parent_params.n):
             request_id, child_params = parent_request.get_child_info(idx)
             child_request = request if idx == parent_params.n - 1 else copy(request)
             child_request.request_id = request_id
             child_request.sampling_params = child_params
+            pd_hooks.frontend.fanout_child(
+                request, parent_request, child_request, request_id, idx
+            )
             child_requests.append(child_request)
 
         self.check_admission(parent_params.n, parent_request.request_id)
@@ -547,10 +554,13 @@ class AsyncLLM(EngineClient):
                 )
 
             for child_request in child_requests:
-                await self.engine_core.add_request_async(child_request)
+                await pd_hooks.frontend.send_in_submission(
+                    self, child_request, parent_request
+                )
                 if self.log_requests:
                     logger.info("Added request %s.", child_request.request_id)
-        except BaseException:
+        except BaseException as exc:
+            pd_hooks.frontend.record_failure(self, parent_request.request_id, exc)
             await self.abort(parent_request.request_id, internal=True)
             raise
         return queue
@@ -563,6 +573,7 @@ class AsyncLLM(EngineClient):
         index: int,
         queue: RequestOutputCollector,
     ):
+        pd_hooks.frontend.default_tokenization(request, parent_req)
         if parent_req is None and not self.output_processor.has_request(
             request.request_id
         ):
@@ -572,7 +583,7 @@ class AsyncLLM(EngineClient):
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
 
         # Add the EngineCoreRequest to EngineCore (separate process).
-        await self.engine_core.add_request_async(request)
+        await pd_hooks.frontend.send_in_submission(self, request, parent_req)
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)
@@ -618,10 +629,12 @@ class AsyncLLM(EngineClient):
             **inputs,  # type: ignore[arg-type]
         )
         self.input_processor.assign_request_id(final_req)
+        final_req.pd_tokenization = None
         internal_req_id = final_req.request_id
 
         queue = RequestOutputCollector(sampling_params.output_kind, internal_req_id)
 
+        @pd_hooks.frontend.stream_input_scope(request_id)
         async def handle_inputs():
             cancelled = False
             errored = False
@@ -651,12 +664,14 @@ class AsyncLLM(EngineClient):
                     )
                     await self._add_request(req, prompt_text, None, 0, queue)
                     any_added = True
-            except (asyncio.CancelledError, GeneratorExit):
+            except (asyncio.CancelledError, GeneratorExit) as error:
                 cancelled = True
+                pd_hooks.frontend.stream_input_failed("cancelled", error)
             except Exception as error:
                 # Wrap in InputStreamError so generate() can propagate it
                 # without wrapping in EngineGenerateError.
                 queue.put(InputStreamError(error))
+                pd_hooks.frontend.stream_input_failed("error", error)
                 errored = True
             finally:
                 queue._input_stream_task = None
@@ -776,8 +791,9 @@ class AsyncLLM(EngineClient):
         # If the request is disconnected by the client, generate()
         # is cancelled or the generator is garbage collected. So,
         # we abort the request if we end up here.
-        except (asyncio.CancelledError, GeneratorExit):
+        except (asyncio.CancelledError, GeneratorExit) as exc:
             if q is not None:
+                pd_hooks.frontend.record_failure(self, q.request_id, exc)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 logger.info("Request %s aborted.", request_id)
@@ -798,6 +814,7 @@ class AsyncLLM(EngineClient):
         # Error from input stream generator - propagate directly.
         except InputStreamError as e:
             if q is not None:
+                pd_hooks.frontend.record_failure(self, q.request_id, e.cause)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 logger.info("Request %s failed (input error): %s.", request_id, e)
@@ -806,6 +823,7 @@ class AsyncLLM(EngineClient):
         # Unexpected error in the generate() task (possibly recoverable).
         except Exception as e:
             if q is not None:
+                pd_hooks.frontend.record_failure(self, q.request_id, e)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 try:
@@ -906,7 +924,7 @@ class AsyncLLM(EngineClient):
                 logger.exception("AsyncLLM output_handler failed.")
                 output_processor.propagate_error(e)
 
-        self.output_handler = asyncio.create_task(output_handler())
+        self.output_handler = pd_hooks.frontend.shared_task(output_handler())
 
     async def abort(
         self, request_id: str | Iterable[str], internal: bool = False
@@ -1042,8 +1060,9 @@ class AsyncLLM(EngineClient):
 
         # If the request is disconnected by the client, generate()
         # is cancelled. So, we abort the request if we end up here.
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             if q is not None:
+                pd_hooks.frontend.record_failure(self, q.request_id, exc)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 logger.info("Request %s aborted.", request_id)
@@ -1064,6 +1083,7 @@ class AsyncLLM(EngineClient):
         # Unexpected error in the generate() task (possibly recoverable).
         except Exception as e:
             if q is not None:
+                pd_hooks.frontend.record_failure(self, q.request_id, e)
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
                 logger.info("Request %s failed.", request_id)

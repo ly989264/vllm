@@ -14,6 +14,7 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.metrics import pd_hooks
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -50,6 +51,7 @@ class KVConnectorModelRunnerMixin:
         )
 
     @staticmethod
+    @pd_hooks.worker.finalize_scope
     def finalize_kv_connector() -> None:
         """Finalize the KV connector: wait_for_save and clear metadata.
 
@@ -57,7 +59,7 @@ class KVConnectorModelRunnerMixin:
         """
         if has_kv_transfer_group():
             kv_connector = get_kv_transfer_group()
-            kv_connector.wait_for_save()
+            pd_hooks.worker.save_wait(None, kv_connector.wait_for_save, deferred=True)()
             kv_connector.clear_connector_metadata()
 
     # This context manager must be used within an active forward context.
@@ -75,6 +77,7 @@ class KVConnectorModelRunnerMixin:
         assert isinstance(kv_connector, KVConnectorBase)
         assert scheduler_output.kv_connector_metadata is not None
         kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
+        pd_hooks.worker.keep_deferred_context(kv_connector, defer_finalize)
 
         # Start this step's KV loads, ordered after any in-flight KV block
         # zeroing. Sync loads feed this step's forward so must precede it;
@@ -82,18 +85,19 @@ class KVConnectorModelRunnerMixin:
         # their host-side submission cost off the critical path.
         start_after_forward = not scheduler_output.has_sync_kv_loads
         if not start_after_forward:
-            kv_connector.start_load_kv(get_forward_context())
+            pd_hooks.worker.start_load_kv(kv_connector, get_forward_context)
         try:
             yield output
         finally:
             if start_after_forward:
-                kv_connector.start_load_kv(get_forward_context())
+                pd_hooks.worker.start_load_kv(kv_connector, get_forward_context)
             if not defer_finalize:
-                kv_connector.wait_for_save()
+                pd_hooks.worker.save_wait(None, kv_connector.wait_for_save, deferred=False)()
 
             transfer_results = kv_connector.get_transfer_results(
                 scheduler_output.finished_req_ids
             )
+            pd_hooks.worker.completion_observed(transfer_results)
             output.finished_sending = transfer_results.finished_sending
             output.finished_recving = transfer_results.finished_recving
             output.failed_recving = transfer_results.failed_recving
