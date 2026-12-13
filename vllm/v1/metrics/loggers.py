@@ -894,7 +894,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.histogram_iteration_tokens = create_metric_per_engine(
             histogram_iteration_tokens, per_engine_labelvalues
         )
-        pd_hooks.metrics.register_step_histogram(self, labelnames, per_engine_labelvalues)
+        try:
+            pd_hooks.metrics.register_step_histogram(self, labelnames, per_engine_labelvalues)
+        except Exception:
+            pass
 
         histogram_max_num_generation_tokens_request = self._histogram_cls(
             name="vllm:request_max_num_generation_tokens",
@@ -1146,7 +1149,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
     ):
         """Log to prometheus."""
         if scheduler_stats is not None:
-            pd_hooks.metrics.observe_step(self, scheduler_stats, engine_idx)
+            try:
+                pd_hooks.metrics.observe_step(self, scheduler_stats, engine_idx)
+            except Exception:
+                pass
             self.gauge_scheduler_running[engine_idx].set(
                 scheduler_stats.num_running_reqs
             )

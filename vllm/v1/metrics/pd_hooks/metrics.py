@@ -49,38 +49,54 @@ def step_kind(scheduler_output) -> str:
     request."""
     if scheduler_output.scheduled_new_reqs:
         return "context"
-    cached = scheduler_output.scheduled_cached_reqs
-    for req_id in scheduler_output.num_scheduled_tokens:
-        if cached.is_context_phase(req_id):
-            return "context"
-    return "generation"
+    # Every scheduled cached request is in num_scheduled_tokens, so "a scheduled request in its context phase" is
+    # "a cached request with no output token yet". A scan of the list, without the per-request dict that
+    # is_context_phase() builds (upstream builds it only for iteration-details logging).
+    return "context" if 0 in scheduler_output.scheduled_cached_reqs.num_output_tokens else "generation"
 
 
 def register_step_histogram(stat_logger, labelnames, per_engine_labelvalues) -> None:
     """PrometheusStatLogger.__init__: the histogram per engine and step kind, through the logger's own histogram
-    class (so several API server processes are merged as for vLLM's other histograms)."""
+    class (so several API server processes are merged as for vLLM's other histograms). Never raises: on any error
+    the histogram is not registered and one WARNING line names the error."""
     stat_logger._pd_step_histogram = None
-    if not step_enabled():
-        return
-    histogram = stat_logger._histogram_cls(
-        name=STEP_METRIC,
-        documentation="Host time of one engine step (schedule to output, overlap with the previous batch removed).",
-        buckets=STEP_BUCKETS,
-        labelnames=list(labelnames) + ["step_kind"],
-    )
-    stat_logger._pd_step_histogram = {
-        idx: {kind: histogram.labels(*values, kind) for kind in STEP_KINDS}
-        for idx, values in per_engine_labelvalues.items()
-    }
+    try:
+        if not step_enabled():
+            return
+        histogram = stat_logger._histogram_cls(
+            name=STEP_METRIC,
+            documentation="Host time of one engine step (schedule to output, overlap with the previous batch removed).",
+            buckets=STEP_BUCKETS,
+            labelnames=list(labelnames) + ["step_kind"],
+        )
+        stat_logger._pd_step_histogram = {
+            idx: {kind: histogram.labels(*values, kind) for kind in STEP_KINDS}
+            for idx, values in per_engine_labelvalues.items()
+        }
+    except Exception as exc:
+        stat_logger._pd_step_histogram = None
+        _warn("PD_METRICS engine step histogram not registered: %r", exc)
 
 
 def observe_step(stat_logger, scheduler_stats, engine_idx: int) -> None:
-    """PrometheusStatLogger.record: one observation per step that carries a duration."""
-    per_engine = getattr(stat_logger, "_pd_step_histogram", None)
-    seconds = getattr(scheduler_stats, "pd_step_seconds", None)
-    if per_engine is None or seconds is None:
-        return
-    by_kind = per_engine.get(engine_idx)
-    kind = getattr(scheduler_stats, "pd_step_kind", None)
-    if by_kind is not None and kind in by_kind:
-        by_kind[kind].observe(seconds)
+    """PrometheusStatLogger.record: one observation per step that carries a duration. Never raises."""
+    try:
+        per_engine = getattr(stat_logger, "_pd_step_histogram", None)
+        seconds = getattr(scheduler_stats, "pd_step_seconds", None)
+        if per_engine is None or seconds is None:
+            return
+        by_kind = per_engine.get(engine_idx)
+        kind = getattr(scheduler_stats, "pd_step_kind", None)
+        if by_kind is not None and kind in by_kind:
+            by_kind[kind].observe(seconds)
+    except Exception:
+        pass
+
+
+def _warn(text: str, *args) -> None:
+    try:
+        import logging
+
+        logging.getLogger("vllm.pd_metrics").warning(text, *args)
+    except Exception:
+        pass

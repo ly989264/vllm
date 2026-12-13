@@ -93,16 +93,19 @@ def attach_output_identity(
     outputs: dict[int, EngineCoreOutputs], scheduler_output: SchedulerOutput
 ) -> None:
     frame = _FRAME.get()
-    if frame is not None and frame.step_metric is not None:
-        # The step's duration travels with the step's scheduler stats (declared fields of SchedulerStats).
-        seconds, kind = frame.step_metric
-        frame.step_metric = None
-        for batch in outputs.values():
-            stats = batch.scheduler_stats
-            if stats is not None:
-                stats.pd_step_seconds = seconds
-                stats.pd_step_kind = kind
-                break
+    try:
+        if frame is not None and frame.step_metric is not None:
+            # The step's duration travels with the step's scheduler stats (declared fields of SchedulerStats).
+            seconds, kind = frame.step_metric
+            frame.step_metric = None
+            for batch in outputs.values():
+                stats = batch.scheduler_stats
+                if stats is not None:
+                    stats.pd_step_seconds = seconds
+                    stats.pd_step_kind = kind
+                    break
+    except Exception:
+        pass
     # The popped scheduler output owns async results, even when a newer
     # execution has already been submitted on the same core thread.
     for batch in outputs.values():
@@ -269,8 +272,11 @@ def scheduled(self) -> SchedulerOutput:
     """Replaces ``self.scheduler.schedule(...)`` in both step functions: the step's
     summary (``schedule``), kept for this output, and its execution scope."""
     output, summary = schedule(self)
-    if step_metrics.step_enabled():
-        _step_started(self, output)
+    try:
+        if step_metrics.step_enabled():
+            _step_started(self, output)
+    except Exception:
+        pass
     frame = _FRAME.get()
     if frame is not None:
         _queued(self)[id(output)] = (output, summary)
