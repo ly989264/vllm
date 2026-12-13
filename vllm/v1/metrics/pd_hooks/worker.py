@@ -61,16 +61,19 @@ class PdFinishClaim:
             self._write(result)
 
     def _returned(self, status: str, error_type: str | None) -> None:
+        # The held-table entry is made under the claim's lock, so a release() on another thread either sees the
+        # result and writes (and removes the entry) after it, or runs before it and leaves the write to us.
+        # Lock order: the claim's lock, then _PD_CLAIMS_LOCK; nothing takes them the other way round.
         with self._lock:
             if self._written:
                 return
             self._result = (status, error_type)
             write_now = self._released
+            if not write_now:
+                with _PD_CLAIMS_LOCK:
+                    _PD_HELD[id(self)] = self
         if write_now:
             self._write((status, error_type))
-        else:
-            with _PD_CLAIMS_LOCK:
-                _PD_HELD[id(self)] = self
 
     def _write(self, result: tuple[str, str | None]) -> None:
         with self._lock:

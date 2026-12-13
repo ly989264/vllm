@@ -310,10 +310,6 @@ class EngineCoreOutput(
     # [num_scored_rows, num_token_ids]; appended last for array_like compatibility.
     prompt_token_id_logprobs: torch.Tensor | None = None
 
-    # Diagnostic ownership from the actual completed execution. Keep appended
-    # defaults for array_like compatibility, including pre-execution errors.
-    pd_execution_id: str | None = None
-
     # Sent with FinishReason.ERROR, e.g. when a paused engine rejects a request.
     error: RequestError | None = None
 
@@ -321,6 +317,10 @@ class EngineCoreOutput(
     # Sent once, on the first output, when watermark_config is set. Appended last
     # for array_like compatibility.
     watermarking: bool | None = None
+
+    # Diagnostic ownership from the actual completed execution. Appended after
+    # the last upstream field so array_like positions of upstream fields are kept.
+    pd_execution_id: str | None = None
 
     @property
     def finished(self) -> bool:

@@ -193,6 +193,15 @@ def emit_request_terminal(
     if finish:
         finish_request(req_state)
 
+def rejected(req_state, error) -> None:
+    """process_outputs, a request the engine rejected on arrival (e.g. a paused engine), before _finish_request:
+    its terminal record with status error. Nothing was run, so there is no first-token time. Never raises."""
+    try:
+        emit_request_terminal(req_state, "error", error_type=type(error.to_exception()).__name__)
+    except Exception:
+        pass
+
+
 def finish_request(req_state) -> None:
     status = req_state.pd_terminal_status
     req_state.pd_batch.finish(

@@ -601,6 +601,11 @@ def _write(event: str, fields: dict[str, Any]) -> None:
         pass
 
 
+def _no_batch() -> None:
+    """What an unpickled Batch becomes (see Batch.__reduce__)."""
+    return None
+
+
 class Batch:
     """One original lifecycle's bounded timing/identity accumulator."""
 
@@ -614,6 +619,14 @@ class Batch:
         self.closed = False
         self._lock = threading.RLock()
         self._dropped = 0
+
+    # A Batch is live diagnostic state with a lock. When an object that refers to it is deep-copied or pickled (for
+    # example RequestOutput.metrics, a RequestStateStats), the copy gets None in its place instead of failing.
+    def __deepcopy__(self, memo: dict) -> None:
+        return None
+
+    def __reduce__(self):
+        return (_no_batch, ())
 
     def update(self, **fields: Any) -> None:
         with self._lock:
