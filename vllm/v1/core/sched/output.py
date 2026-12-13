@@ -306,6 +306,11 @@ class SchedulerOutput:
     # drafter can skip proposing them.
     skip_drafts: bool = False
 
+    # Fixed diagnostic wire field. Identity is assigned by the scheduler, never
+    # reconstructed from worker-local counters or request ordering. Last, so a
+    # positional construction keeps the original field order.
+    pd_execution_id: str | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

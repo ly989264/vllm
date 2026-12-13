@@ -28,6 +28,7 @@ from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.utils import ConstantList
 
+from vllm.v1.metrics import pd_hooks
 if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
     from vllm.v1.core.kv_cache_utils import BlockHash
@@ -82,6 +83,7 @@ class Request:
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
+        pd_identity: dict[str, Any] | None = None,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
     ) -> None:
@@ -235,6 +237,8 @@ class Request:
         # Prompt block hashes precomputed by the frontend; the hasher continues
         # from the first block they don't cover. Hidden from the cyclic GC: it
         # only holds bytes, one per block.
+        pd_hooks.request.init_fields(self, pd_identity)
+
         self.block_hashes: list[BlockHash] = gc_untrack(block_hashes or [])
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
@@ -281,6 +285,7 @@ class Request:
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
+            pd_identity=request.pd_identity,
             block_hashes=block_hashes,
         )
 
@@ -297,6 +302,7 @@ class Request:
 
         self.update_block_hashes()
 
+    @pd_hooks.request.hash_scope
     def update_block_hashes(self) -> None:
         """Compute block hashes for any new full blocks and append them."""
         if self._block_hasher is not None:

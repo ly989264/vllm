@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+from vllm.v1.metrics import pd_hooks
 
 
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
@@ -550,6 +551,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return prompt
 
+    @pd_hooks.render.render_scope("render_prompts")
     def render_prompts(
         self,
         prompts: Sequence[DictPrompt | bytes],
@@ -573,6 +575,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return prompt
 
+    @pd_hooks.render.render_scope("render_prompts_async")
     async def render_prompts_async(
         self,
         prompts: Sequence[DictPrompt | bytes],
@@ -623,6 +626,7 @@ class BaseRenderer(ABC, Generic[_T]):
         )
 
     @staticmethod
+    @pd_hooks.render.with_tokenizer_boundary
     def _build_tokens_prompt(
         token_ids: Sequence[int],
         prompt: "TextPrompt",
@@ -713,6 +717,7 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: SingletonDictPrompt,
         params: TokenizeParams,
     ) -> SingletonTokPrompt:
+        prompt = pd_hooks.render.tokenize_skipped_if_pretokenized(prompt)
         if "prompt_token_ids" not in prompt and "prompt_embeds" not in prompt:
             if not isinstance(prompt.get("prompt"), str):
                 raise TypeError(
@@ -723,7 +728,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 self.tokenizer, prompt["prompt"]
             )
             prompt = params.apply_pre_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
-            prompt = self._tokenize_prompt(prompt, params)
+            prompt = pd_hooks.render.tokenize("tokenizer_sync", self._tokenize_prompt)(prompt, params)
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
 
         prompt = params.apply_post_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
@@ -757,6 +762,7 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: SingletonDictPrompt,
         params: TokenizeParams,
     ) -> SingletonTokPrompt:
+        prompt = pd_hooks.render.tokenize_skipped_if_pretokenized(prompt)
         if "prompt_token_ids" not in prompt and "prompt_embeds" not in prompt:
             if not isinstance(prompt.get("prompt"), str):
                 raise TypeError(
@@ -767,7 +773,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 self.tokenizer, prompt["prompt"]
             )
             prompt = params.apply_pre_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
-            prompt = await self._tokenize_prompt_async(prompt, params)
+            prompt = await pd_hooks.render.tokenize_async("tokenizer_async_await", self._tokenize_prompt_async)(prompt, params)
             prompt = self._apply_prompt_char_offset(prompt, prompt_char_offset)
 
         prompt = params.apply_post_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
@@ -1260,6 +1266,7 @@ class BaseRenderer(ABC, Generic[_T]):
             )
 
         engine_input["arrival_time"] = arrival_time
+        engine_input["pd_tokenization"] = pd_hooks.render.tokenization_boundary(prompt)
 
         return engine_input
 
@@ -1283,6 +1290,7 @@ class BaseRenderer(ABC, Generic[_T]):
             )
 
         engine_input["arrival_time"] = arrival_time
+        engine_input["pd_tokenization"] = pd_hooks.render.tokenization_boundary(prompt)
 
         return engine_input
 
@@ -1353,10 +1361,10 @@ class BaseRenderer(ABC, Generic[_T]):
         if tok_params is None:
             tok_params = self.default_chat_tok_params
 
-        rendered = [
+        rendered = pd_hooks.render.render_all("render_messages", len(conversations))(
             self.render_messages(conversation, chat_params)
             for conversation in conversations
-        ]
+        )
 
         out_conversations = list[list["ConversationMessage"]]()
         dict_prompts = list[DictPrompt]()
@@ -1400,7 +1408,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         out_conversations = list[list["ConversationMessage"]]()
         dict_prompts = list[DictPrompt]()
-        for conv, prompt in await asyncio.gather(*rendered):
+        for conv, prompt in await pd_hooks.render.render_all_async("render_messages_async", len(conversations), asyncio.gather(*rendered)):
             out_conversations.append(conv)
             dict_prompts.append(prompt)
 

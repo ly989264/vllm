@@ -74,6 +74,7 @@ from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
 
 logger = init_logger(__name__)
+from vllm.entrypoints.serve.utils import pd_diagnostics as pd_api
 
 
 def _get_mm_token_counts(engine_input: EngineInput) -> dict[str, int]:
@@ -564,6 +565,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     for _ in range(num_choices)
                 ]
         except Exception as e:
+            pd_api.generation_error(e)
             logger.exception("Error in parser creation.")
             yield self.create_error_response(e)
             return
@@ -956,10 +958,12 @@ class OpenAIServingChat(GenerateBaseServing):
                     )
 
         except GenerationError as e:
+            pd_api.generation_error(e)
             yield self.create_error_response(
                 str(e), err_type="InternalServerError", status_code=e.status_code
             )
         except Exception as e:
+            pd_api.generation_error(e)
             logger.exception("Error in chat completion stream generator.")
             yield self.create_error_response(e)
 
@@ -982,6 +986,7 @@ class OpenAIServingChat(GenerateBaseServing):
             async for res in result_generator:
                 final_res = res
         except asyncio.CancelledError:
+            pd_api.generation_error(asyncio.CancelledError())
             return self.create_error_response("Client disconnected")
 
         if final_res is None:

@@ -21,6 +21,7 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.metrics import pd_hooks
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -71,6 +72,7 @@ class ActiveKVConnector(KVConnector):
 
         self._pending_load_kwargs: dict[str, Any] | None = None
         self._disabled = False
+        self._pd_context: dict[str, Any] = {}
 
     def pre_forward(
         self,
@@ -81,6 +83,7 @@ class ActiveKVConnector(KVConnector):
         if self._disabled:
             return
 
+        self._pd_context = pd_hooks.diag.current()
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
         self.kv_connector.handle_preemptions(kv_connector_metadata)
@@ -115,6 +118,7 @@ class ActiveKVConnector(KVConnector):
             load_kwargs["attn_metadata"] = attn_metadata
         return load_kwargs
 
+    @pd_hooks.worker.load_submit_scope
     def _start_load_kv(self) -> None:
         load_kwargs = self._pending_load_kwargs
         assert load_kwargs is not None
@@ -126,6 +130,7 @@ class ActiveKVConnector(KVConnector):
             with set_forward_context(None, self.vllm_config):
                 self.kv_connector.start_load_kv(get_forward_context(), **load_kwargs)
 
+    @pd_hooks.worker.connector_scope
     def finish_forward(self) -> None:
         if not self._disabled:
             self.kv_connector.finish_forward()
@@ -139,13 +144,17 @@ class ActiveKVConnector(KVConnector):
         if self._disabled:
             return None
 
+        pd_hooks.worker.keep_deferred_context(self.kv_connector, defer_finalize)
+
         if self._pending_load_kwargs is not None:
             self._start_load_kv()
 
         output = KVConnectorOutput()
         if not defer_finalize:
-            self.kv_connector.wait_for_save()
-        transfer_results = self.kv_connector.get_transfer_results(finished_req_ids)
+            pd_hooks.worker.save_wait(
+                self, self.kv_connector.wait_for_save, deferred=False
+            )()
+        transfer_results = pd_hooks.worker.transfer_results(self, self.kv_connector.get_transfer_results)(finished_req_ids)
         output.finished_sending = transfer_results.finished_sending or None
         output.finished_recving = transfer_results.finished_recving or None
         output.failed_recving = transfer_results.failed_recving
@@ -159,10 +168,13 @@ class ActiveKVConnector(KVConnector):
             self.kv_connector.clear_connector_metadata()
         return output
 
+    @pd_hooks.worker.finalize_scope
     def finalize_step(self) -> None:
         if self._disabled:
             return
-        self.kv_connector.wait_for_save()
+        pd_hooks.worker.save_wait(
+            None, self.kv_connector.wait_for_save, deferred=True
+        )()
         self.kv_connector.clear_connector_metadata()
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:

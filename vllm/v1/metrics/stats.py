@@ -15,6 +15,7 @@ from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
 logger = init_logger(__name__)
 
+from vllm.v1.metrics import pd_hooks
 if TYPE_CHECKING:
     from vllm.v1.engine import EngineCoreEvent, EngineCoreOutput, FinishReason
 
@@ -254,6 +255,10 @@ class SchedulerStats:
 
     perf_stats: PerfStats | None = None
 
+    # Panel one's engine step duration (pd_hooks.metrics): host seconds and vLLM's step kind.
+    pd_step_seconds: float | None = None
+    pd_step_kind: str | None = None
+
 
 @dataclass
 class RequestStateStats:
@@ -276,6 +281,9 @@ class RequestStateStats:
 
     # Track if this request is corrupted (NaNs in logits)
     is_corrupted: bool = False
+
+    # Request-owned diagnostics never inherit the shared output task's context.
+    pd_batch: pd_hooks.diag.Batch | None = field(default=None, repr=False)
 
     # Track if this request was sampled with the engine watermark
     is_watermarked: bool = False
@@ -636,6 +644,7 @@ class IterationStats:
             num_cached_tokens=num_cached_tokens,
         )
         self.finished_requests.append(finished_req)
+        pd_hooks.output.finished_request_stats(req_stats, request_id, finish_reason, finished_req)
 
         # Count corrupted requests when they finish (only once per request)
         if req_stats.is_corrupted:
