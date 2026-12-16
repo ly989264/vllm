@@ -285,6 +285,68 @@ HOOKED_ANCHORS: dict[tuple[str, str], str] = {
     ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner.sample_tokens"): "V80",
 }
 
+#: Every anchor of phase 1 that stage B deletes from the image, by gate key, and where this side
+#: consults the gate for it. The keys are the anchor identifiers of the group table: a point number
+#: for an anchor of this repository, an anchor identifier for one of vllm-ascend (the three anchors
+#: of NPUModelRunner.sample reach the helpers of pd_hooks/worker.py, so their gate is here).
+#:
+#: ``gate:`` the construct that produces the record consults the gate and gives way: a decorator
+#: returns the function it was applied to, a helper that wraps a call returns the call unchanged,
+#: and a helper that only records returns without recording.
+#: ``silent:`` the construct builds a summary that other points of this side read, so the state is
+#: still built and only the write is skipped (Batch(hooked_point=...), P9). The node side reuses the
+#: identity of that summary instead of minting its own.
+#: ``state:`` the anchor writes nothing but the single state base of C35 (an identifier, a context,
+#: a counter, a field declaration). It is not gated: a later batch's node wrapper reads that state
+#: instead of writing its own, exactly as C35 rules for coupling group 6, and gating it would leave
+#: the patch's own points without their base.
+#:
+#: HOOKED_ANCHORS resolves one key that is not here, V80: a later phase moves its three anchors, and
+#: the gate image is frozen after batch 0 (C20), so its gate is already in place.
+STAGE_B_GATING: dict[str, str] = {
+    "V06": "gate: render.render_scope, render.with_tokenizer_boundary (by anchor)",
+    "V07": "gate: render.tokenize_skipped_if_pretokenized",
+    "V08": "gate: render.tokenize, render.tokenize_async",
+    "V09": "state: the boundary the engine input carries (render.tokenization_boundary)",
+    "V12": "gate: render.reused_prompt_skipped",
+    "V16": "gate: scheduler.pd_range (by anchor)",
+    "V17": "state: KVCacheManager._pd_range_depth and pd_stage_ns, read by V16",
+    "V20": "gate: scheduler.schedule_scope (by anchor), scheduler.shutdown",
+    "V21": "state: Scheduler._pd_decode, _pd_engine_id and _pd_kv_ready_open",
+    "V22": "state: the candidate wait of request.queue_transition (group:candidate_wait)",
+    "V23": "gate: scheduler.after_schedule, the request_ids of the step record",
+    "V25": "state: the request identity and the queue start of Scheduler.add_request",
+    "V27": "gate: scheduler.kv_ready_promoted",
+    "V29": "gate: scheduler.lookup",
+    "V34": "silent: frontend.api_submission; state: frontend.default_tokenization",
+    "V35": "state: the identity of frontend.current_submission_identity",
+    "V37": "gate: frontend.shared_task",
+    "V38": "state: the child identity of frontend.fanout_child",
+    "V39": "state: the fan-out accounting of frontend.begin_fanout, read by V40",
+    "V40": "gate: frontend.send_engine_request",
+    "V45": "gate: engine.log_startup",
+    "V52": "gate: frontend.watched_send",
+    "V53": "gate: frontend.with_context_snapshot_of",
+    "V54": "gate: frontend.link_request_id",
+    "V57": "gate: output.outputs_scope (by anchor)",
+    "V58": "silent: output.init_state; state: output.link_stats",
+    "V59": "gate: output.link_engine_request",
+    "V63": "gate: output.detokenize",
+    "V67": "state: the RequestStateStats.pd_batch field, written by V58",
+    "V68": "gate: output.finished_request_stats",
+    "V70": "gate: request.hash_scope (by anchor)",
+    "V73": "gate: worker.load_submit_scope, connector_scope, finalize_scope (by anchor)",
+    "V74": "state: ActiveKVConnector._pd_context and the deferred context",
+    "V75": "gate: worker.save_wait",
+    "V77": "gate: worker.init_device_scope, execute_scope (by anchor)",
+    "V78": "gate: worker.wrapper_sample",
+    "V81": "gate: worker.forward, for the three modes phase 1 moves",
+    "V82": "gate: worker.sampling, worker.device_stage",
+    "model_runner-05": "gate: worker.device_stage, the lm_head stage of NPUModelRunner.sample",
+    "model_runner-06": "gate: worker.sampling, the sampler of NPUModelRunner.sample",
+    "model_runner-07": "gate: worker.sampling, the rejection sampler of NPUModelRunner.sample",
+}
+
 _HOOKED_ENTRY = re.compile(r"\A[A-Za-z0-9_.:-]+\Z")
 _HOOKED: frozenset[str] | None = None
 _HOOKED_SOURCE = "default"
@@ -397,7 +459,14 @@ def hooked_decoration(func, group: str | None = None) -> bool:
 
     Decided once, when the decorator is applied, because the list is read once per process. An
     anchor that is missing from HOOKED_ANCHORS is recorded here so that the lab sees the hole
-    instead of a point that records on both sides (R4)."""
+    instead of a point that records on both sides (R4).
+
+    Only for an anchor that needs no bypass at run time: one that stands on its own, or one whose
+    whole coupling group moves with it. A member of a coupling group that stays on the patch side
+    and has to answer a group bypass of the node side's circuit breaker (G5) cannot be decided when
+    the decorator is applied: it has to call bypassed(anchor, group) in the body that runs, the way
+    the permanently in-place V49 and V50 do (P2-2). A process that changes PD_DIAG_HOOKED after the
+    module was imported does not change a decoration decided here either."""
     try:
         if not hooked_points():
             return False

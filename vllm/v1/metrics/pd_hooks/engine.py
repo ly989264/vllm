@@ -147,6 +147,7 @@ def schedule(self) -> tuple[SchedulerOutput, diag.Batch]:
         with diag.collect(summary):
             output = self.scheduler.schedule(self._should_throttle_prefills())
         if output.pd_execution_id is None:
+            # Group 6's state base, minted whether or not the group records here (C35).
             output.pd_execution_id = diag.new_id("execution")
         summary.update(
             execution_id=output.pd_execution_id,
@@ -237,6 +238,8 @@ def finish_queued_on_shutdown(batch_queue) -> None:
 
 def log_startup(scheduler) -> None:
     """EngineCore.__init__: the PD_DIAG_STARTUP scheduler line and the diag level line."""
+    if diag.point_hooked("V45"):
+        return
     _pd_startup_log_scheduler(scheduler)
     diag.log_diag_level(logger, "engine_core")
 
@@ -254,6 +257,12 @@ class _StepFrame:
         self.step_metric = None
 
 
+# The state of coupling group 6 is written here without consulting the gate, on purpose: _FRAME,
+# the queued map of _queued(), the output's pd_execution_id and the step's _pd_step_t0 are the
+# single state base of C35, read by the permanently in-place V49 and V50 and by the step metric.
+# Only the record is gated, by the summary that schedule() builds silent (hooked_point/hooked_group,
+# P9). A batch 2 node wrapper of the group hooks the record emission alone: it reuses the state
+# built here and never writes its own, so that the two sides cannot overwrite each other.
 _FRAME: contextvars.ContextVar[_StepFrame | None] = contextvars.ContextVar(
     "pd_engine_step", default=None
 )

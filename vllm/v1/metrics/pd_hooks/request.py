@@ -221,7 +221,12 @@ def queue_transition(
     *,
     completion: str | None = None,
 ) -> None:
-    """Measure initial enqueue to first candidate, excluding retry waits."""
+    """Measure initial enqueue to first candidate, excluding retry waits.
+
+    The "queued" and "candidate" transitions (V25, V22) write no record: they are the wait
+    accounting the terminal record below reads, and for V22 the state the Ascend scheduler of
+    coupling group 4 reads as well, so neither is gated (C35, STAGE_B_GATING).
+    """
     if self.pd_terminal_emitted:
         return
     if transition == "queued":

@@ -319,6 +319,10 @@ def wrapper_sample(wrapper: Any, grammar_output: Any, *args: Any, **kwargs: Any)
     """WorkerWrapperBase.sample_tokens: in the context execute_model kept, then drop it."""
     context = getattr(wrapper, "_pd_worker_context", None)
     try:
+        if diag.point_hooked("V78"):
+            # The node wrapper of sample_tokens carries the context; the execution's context is
+            # still dropped here, since nothing of the node side can reach this attribute.
+            return wrapper.worker.sample_tokens(grammar_output, *args, **kwargs)
         with diag.scope(**(context or {})):
             return wrapper.worker.sample_tokens(grammar_output, *args, **kwargs)
     finally:
@@ -339,7 +343,11 @@ def completion_observed(transfer_results: Any) -> None:
 
 
 def keep_deferred_context(kv_connector: Any, defer_finalize: bool) -> None:
-    """The step's context, for the deferred finalize that runs after it returned."""
+    """The step's context, for the deferred finalize that runs after it returned.
+
+    V74 writes no record: _pd_context and the deferred context are the state base the save and
+    transfer records of this side read, so they are not gated (C35, STAGE_B_GATING).
+    """
     if defer_finalize:
         kv_connector._pd_deferred_context = diag.current()
 
@@ -390,6 +398,9 @@ def save_wait(connector: Any, wait_for_save, **fields: Any):
 
     ``connector`` is the ActiveKVConnector whose step context applies, or None.
     """
+
+    if diag.point_hooked("V75"):
+        return wait_for_save
 
     def call():
         with contextlib.ExitStack() as stack:
@@ -453,9 +464,23 @@ def _device_measure(runner: Any, stage: str) -> contextlib.AbstractContextManage
     return contextlib.nullcontext()
 
 
+#: The anchors of vllm-ascend that reach the helpers below through the same hook as this side's
+#: V82: NPUModelRunner.sample calls them with the same stage names, and one hook covers both
+#: repositories, so either key gives way here (C32, STAGE_B_GATING).
+_ASCEND_SAMPLING = {"sampler": "model_runner-06", "rejection": "model_runner-07"}
+_ASCEND_DEVICE_STAGE = {"lm_head": "model_runner-05"}
+
+#: The forward modes phase 1 moves. The eager call of self.model stays in the image (tier 4), so the
+#: gate is asked for the three modes that can move and that one keeps recording here.
+_MOVABLE_FORWARD_MODES = ("full_graph", "ubatch", "piecewise_graph")
+
+
 def sampling(algorithm: str, sampler, runner: Any = None):
     """``sampling(algorithm, sampler, runner)(args)``: one runner.sampling record, and the runner's device timing of
     the "sampling" stage when it has one."""
+
+    if diag.point_hooked("V82", _ASCEND_SAMPLING.get(algorithm)):
+        return sampler
 
     def call(*args, **kwargs):
         with (
@@ -471,6 +496,9 @@ def forward(mode: str, run, runner: Any = None):
     """``forward(mode, run, runner)(args)``: one runner.forward record, and the runner's device timing of the
     "forward" stage when it has one."""
 
+    if mode in _MOVABLE_FORWARD_MODES and diag.point_hooked("V81"):
+        return run
+
     def call(*args, **kwargs):
         with (
             diag.span("runner.forward", mode=mode, completion="host_return"),
@@ -484,6 +512,8 @@ def forward(mode: str, run, runner: Any = None):
 def device_stage(runner: Any, name: str, fn):
     """``device_stage(runner, name, fn)(args)``: the call as the runner's device-timed stage ``name`` (its host span
     and device events), or the plain call when the runner has no device timing."""
+    if diag.point_hooked("V82", _ASCEND_DEVICE_STAGE.get(name)):
+        return fn
     stage = getattr(runner, "_pd_device_stage", None)
     if stage is None:
         return fn

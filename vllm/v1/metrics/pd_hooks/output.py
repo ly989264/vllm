@@ -44,6 +44,10 @@ def init_state(
     }
     self.pd_batch = diag.Batch(
         "api_summary",
+        # V58: when the node side records the request's summary, this one is still built and still
+        # carries the counters the detokenize and terminal points of this side write; only its
+        # write is skipped, and the node side reuses this identity (P9, C35).
+        hooked_point="V58",
         scope="request",
         official_status="unavailable" if log_stats else "missing",
         **identity,
@@ -65,11 +69,15 @@ def init_state(
 
 
 def link_stats(self) -> None:
+    """The request's stats point at the same summary (V58's state base, and the V67 field it is
+    written to). Not gated: the summary above goes silent instead (C35, STAGE_B_GATING)."""
     if self.stats is not None:
         self.stats.pd_batch = self.pd_batch
 
 
 def link_engine_request(request_id, req_state, parent_req, request_index) -> None:
+    if diag.point_hooked("V59"):
+        return
     owner = diag.current_batch()
     if owner is not None:
         owner.add_link(
@@ -214,6 +222,8 @@ def finish_request(req_state) -> None:
 
 def finished_request_stats(req_stats, request_id, finish_reason, finished_req) -> None:
     """IterationStats.update_from_finished_request: request_summary of a finished request."""
+    if diag.point_hooked("V68"):
+        return
     if req_stats.pd_batch is not None:
         req_stats.pd_batch.capture(
             "request_summary",
@@ -249,6 +259,9 @@ def finished_request_stats(req_stats, request_id, finish_reason, finished_req) -
 def detokenize(req_state, engine_core_output, update):
     """``pd_hooks.output.detokenize(req_state, output, detokenizer.update)(ids, ...)``:
     one detokenizer update measured by detokenize_span."""
+
+    if diag.point_hooked("V63"):
+        return update
 
     def call(new_token_ids, *args, **kwargs):
         with detokenize_span(req_state, engine_core_output, new_token_ids):

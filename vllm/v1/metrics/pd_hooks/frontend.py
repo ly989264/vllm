@@ -47,6 +47,10 @@ def api_submission(request_id: str, *, stream_input: bool = False):
     submission_id = diag.new_id("api_submission")
     owner = diag.Batch(
         "api_summary",
+        # V34: when the node side records the submission of add_request, this summary is still
+        # built and still carries the submission the calls below read; only its write is skipped,
+        # and the node side reuses this identity instead of minting its own (P9, C35).
+        hooked_point=None if stream_input else "V34",
         scope="engine_input" if stream_input else "engine_submission",
         external_req_id=request_id,
         submission_id=submission_id,
@@ -133,6 +137,8 @@ def with_context_snapshot(process_in_executor):
 
 def link_request_id(request) -> None:
     """InputProcessor.assign_request_id: link the internal id to the submission."""
+    if diag.point_hooked("V54"):
+        return
     owner = diag.current_batch()
     if owner is not None:
         owner.add_link(
@@ -183,7 +189,7 @@ async def send_engine_request(
     accounted: dict[str, int] | None = None,
 ) -> None:
     """Measure this input through local ZMQ ADD completion, before other work."""
-    if owner is None:
+    if owner is None or diag.point_hooked("V40"):
         await self.engine_core.add_request_async(request)
         return
     boundary = getattr(request, "pd_tokenization", None) or {}
@@ -362,7 +368,12 @@ def current_submission_identity() -> dict[str, Any] | None:
 
 
 def begin_fanout(parent_request) -> None:
-    """add_request, n>1: the children share the accounting of their input boundary."""
+    """add_request, n>1: the children share the accounting of their input boundary.
+
+    V39 writes no record: the accounting and the fan-out mark are the state base the send stage
+    (V40) and the failure terminal read, so they are not gated (C35, STAGE_B_GATING). V35 and V38,
+    which only build identities, are kept for the same reason.
+    """
     state = _SUBMISSION.get()
     state.accounted = {}
     state.fanout_parent = parent_request.request_id
@@ -397,6 +408,9 @@ async def send_in_submission(self, request, parent_req) -> None:
 
 def shared_task(coro):
     """AsyncLLM._run_output_handler: the first caller does not own this long-lived task."""
+    if diag.point_hooked("V37"):
+        # The node wrapper of _run_output_handler detaches the task from the submission.
+        return asyncio.create_task(coro)
     token = _SUBMISSION.set(None)
     try:
         with diag.collect(None), diag.scope(**dict.fromkeys(diag.current())):
@@ -407,7 +421,7 @@ def shared_task(coro):
 
 def watched_send(is_add: bool, future):
     """AsyncMPClient._send_input: observe the ADD send of the current submission."""
-    if is_add:
+    if is_add and not diag.point_hooked("V52"):
         watch_add_request_send(future)
     return future
 
@@ -422,6 +436,10 @@ def process_inputs_with_context(processor, context, owner, *args, **kwargs):
 def with_context_snapshot_of(processor):
     """InputProcessor.__init__: process_inputs_async that carries the diagnostics
     context and owner across the renderer's executor boundary."""
+    if diag.point_hooked("V53"):
+        # Upstream's own process_inputs_async, which InputProcessor.__init__ assigned just before
+        # this call, stays in place and the node wrapper carries the context instead.
+        return processor.process_inputs_async
     from vllm.utils.async_utils import make_async
 
     return with_context_snapshot(

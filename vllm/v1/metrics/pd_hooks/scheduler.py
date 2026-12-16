@@ -127,6 +127,8 @@ def init_decode(sched, vllm_config) -> None:
 
     Decided once, after the KV connector and vllm-ascend's config are set up.
     """
+    # V21 writes no record: _pd_decode and _pd_kv_ready_open are the state base every kv_ready
+    # point of this side reads, so they are not gated (C35, STAGE_B_GATING).
     sched._pd_decode = diag.is_pd_decode(vllm_config)
     sched._pd_kv_ready_open = []
 
@@ -272,11 +274,16 @@ def after_schedule(
             and request.num_computed_tokens >= request.num_prompt_tokens
         ):
             request.pd_decode_steps += 1
-    diag.current_batch().update(request_ids=list(num_scheduled_tokens))
+    if not diag.point_hooked("V23"):
+        diag.current_batch().update(request_ids=list(num_scheduled_tokens))
 
 
 def add_request_identity(sched, request) -> None:
-    """Engine, DP rank and KV role join the request's identity at add_request."""
+    """Engine, DP rank and KV role join the request's identity at add_request.
+
+    V25 writes no record here: the identity and the queue start of request.queue_transition are the
+    state base of every later record of this request, so they are not gated (C35, STAGE_B_GATING).
+    """
     transfer = sched.vllm_config.kv_transfer_config
     request.pd_identity = {
         **request.pd_identity,
@@ -287,6 +294,8 @@ def add_request_identity(sched, request) -> None:
 
 
 def shutdown(sched) -> None:
+    if diag.point_hooked("V20"):
+        return
     from vllm.v1.request import RequestStatus
 
     for request in sched.requests.values():
@@ -297,6 +306,8 @@ def shutdown(sched) -> None:
 
 def kv_ready_promoted(sched, request) -> None:
     """D: back to WAITING/PREEMPTED after the KV of a request arrived."""
+    if diag.point_hooked("V27"):
+        return
     if sched._pd_decode:
         pd_req.kv_ready_transition(
             request,
@@ -382,6 +393,9 @@ def kv_ready_finish(sched, request, finished_status) -> None:
 def lookup(sched, get_num_new_matched_tokens):
     """``pd_hooks.scheduler.lookup(self, connector.get_num_new_matched_tokens)(...)``:
     one external lookup measured by external_lookup."""
+
+    if diag.point_hooked("V29"):
+        return get_num_new_matched_tokens
 
     def call(*args, **kwargs):
         with external_lookup(sched):

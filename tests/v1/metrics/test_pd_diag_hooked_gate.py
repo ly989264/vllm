@@ -50,6 +50,15 @@ def _stub_tree():
     logger_module.init_logger = lambda name: __import__("logging").getLogger(name)
     sys.modules["vllm.logger"] = logger_module
 
+    exceptions = types.ModuleType("vllm.exceptions")
+
+    class _ClientError(Exception):
+        pass
+
+    exceptions.GracefulHTTPError = _ClientError
+    exceptions.VLLMClientError = _ClientError
+    sys.modules["vllm.exceptions"] = exceptions
+
     step_metrics = types.ModuleType("vllm.v1.metrics.pd_hooks.metrics")
     step_metrics.step_enabled = lambda: False
     step_metrics.step_kind = lambda output: "decode"
@@ -510,3 +519,362 @@ def test_a_gated_decorator_returns_the_function_unchanged(render):
 
     _gate(diag, "V06")
     assert module.render_scope("render_prompts")(render_prompts) is render_prompts
+
+
+# ------------------------------- the point level gate of the remaining stage B anchors (C20, P9)
+
+@pytest.fixture
+def hooks(modules):
+    """The hook modules whose anchors consult the gate when they run, on the stubbed tree."""
+    diag, _ = modules
+    package = sys.modules["vllm.v1.metrics.pd_hooks"]
+    loaded = {}
+    for name in ("request", "render", "scheduler", "output", "worker", "frontend"):
+        loaded[name] = _load(
+            "vllm.v1.metrics.pd_hooks." + name, _METRICS / "pd_hooks" / (name + ".py")
+        )
+        setattr(package, name, loaded[name])
+    return diag, types.SimpleNamespace(**loaded)
+
+
+def _written(diag):
+    """Collect what this side writes, instead of sending it anywhere."""
+    records: list = []
+    diag._write = lambda event, fields: records.append(event)
+    return records
+
+
+class _Untouched:
+    """An object the patch must not read after it has given way."""
+
+    def __getattr__(self, name):
+        raise AssertionError("the patch read %r after giving way" % name)
+
+
+def test_every_stage_b_anchor_has_one_of_the_three_answers_in_the_table(modules):
+    """Phase 1's stage B deletes 73 anchors of this side, 41 gate keys: each one is gated here, is
+    built silent, or is named as state of C35. Nothing is left without an answer (C20)."""
+    diag, _ = modules
+    kinds: dict[str, int] = {}
+    for key, note in diag.STAGE_B_GATING.items():
+        assert diag._HOOKED_ENTRY.match(key), key
+        kind = note.split(":")[0]
+        assert kind in ("gate", "silent", "state"), note
+        kinds[kind] = kinds.get(kind, 0) + 1
+    assert len(diag.STAGE_B_GATING) == 41
+    assert kinds == {"gate": 29, "silent": 2, "state": 10}
+    # The three anchors of NPUModelRunner.sample record through this repository's helpers.
+    assert {"model_runner-05", "model_runner-06", "model_runner-07"} <= set(
+        diag.STAGE_B_GATING
+    )
+    # Every anchor the decoration time gate resolves is one of those keys, but for the anchors of
+    # the other repository and for V80, whose three anchors a later phase moves: the gate image is
+    # frozen after batch 0 (C20), so its gate is in place before the anchors move.
+    assert set(diag.HOOKED_ANCHORS.values()) - {"pcp-02", "pcp-03", "V80"} <= set(
+        diag.STAGE_B_GATING
+    )
+
+
+def test_the_render_points_give_way_without_touching_the_prompt(hooks):
+    diag, hook = hooks
+    _written(diag)
+    summary = diag.Batch("api_summary")
+
+    _gate(diag, None)
+    prompt = {"prompt_token_ids": [1, 2]}
+    with diag.collect(summary):
+        assert hook.render.tokenize_skipped_if_pretokenized(prompt) is not prompt
+    assert list(summary.stages) == ["tokenize"]
+
+    _gate(diag, "V07")
+    skipped = diag.Batch("api_summary")
+    with diag.collect(skipped):
+        assert hook.render.tokenize_skipped_if_pretokenized(prompt) is prompt
+    assert skipped.stages == {}                        # the record is the node side's
+
+    _gate(diag, "V12")
+    with diag.collect(skipped):
+        hook.render.reused_prompt_skipped([1, 2, 3])
+    assert skipped.stages == {}
+    _gate(diag, None)
+    with diag.collect(skipped):
+        hook.render.reused_prompt_skipped([1, 2, 3])
+    assert set(skipped.stages) == {"render", "tokenize"}
+
+
+def test_the_tokenizer_call_is_handed_back_unwrapped(hooks):
+    diag, hook = hooks
+
+    def tokenize_prompt(prompt, params):
+        return {"prompt_token_ids": [1]}
+
+    _gate(diag, None)
+    assert hook.render.tokenize("tokenizer_sync", tokenize_prompt) is not tokenize_prompt
+    _gate(diag, "V08")
+    assert hook.render.tokenize("tokenizer_sync", tokenize_prompt) is tokenize_prompt
+    assert (
+        hook.render.tokenize_async("tokenizer_async_await", tokenize_prompt)
+        is tokenize_prompt
+    )
+
+
+def test_the_scheduler_points_give_way_before_they_read_the_scheduler(hooks):
+    diag, hook = hooks
+    _gate(diag, "V20")
+    hook.scheduler.shutdown(_Untouched())
+    _gate(diag, "V27")
+    hook.scheduler.kv_ready_promoted(_Untouched(), _Untouched())
+
+    def get_num_new_matched_tokens(request, blocks):
+        return 0
+
+    _gate(diag, "V29")
+    assert hook.scheduler.lookup(_Untouched(), get_num_new_matched_tokens) is (
+        get_num_new_matched_tokens
+    )
+    _gate(diag, None)
+    assert hook.scheduler.lookup(None, get_num_new_matched_tokens) is not (
+        get_num_new_matched_tokens
+    )
+
+
+def test_the_execution_count_stays_while_the_step_record_gives_way(hooks):
+    """V23: the counters of the request are the state base of C35 and stay; only the field the
+    step's record carries is left to the node side."""
+    diag, hook = hooks
+    _written(diag)
+
+    class _Request:
+        pd_execution_id = None
+        pd_executions = 0
+        pd_decode_steps = 0
+        num_computed_tokens = 4
+        num_prompt_tokens = 2
+
+    class _Sched:
+        requests = {"r1": _Request()}
+
+    sched = _Sched()
+    output = types.SimpleNamespace(pd_execution_id="e1")
+    summary = diag.Batch("core_summary")
+
+    _gate(diag, "V23")
+    with diag.collect(summary):
+        hook.scheduler.after_schedule(sched, {"r1": 3}, {}, output, [], 3)
+    assert sched.requests["r1"].pd_executions == 1
+    assert sched.requests["r1"].pd_execution_id == "e1"
+    assert "request_ids" not in summary.fields
+
+    _gate(diag, None)
+    with diag.collect(summary):
+        hook.scheduler.after_schedule(sched, {"r1": 3}, {}, output, [], 3)
+    assert summary.fields["request_ids"] == ["r1"]
+
+
+def test_the_submission_summary_is_built_silent_when_its_point_is_hooked(hooks):
+    """V34 is the state base of the frontend's own points (V35, V38, V39, V40 read the submission
+    from the context), so the summary is built and only its write is skipped."""
+    diag, hook = hooks
+    written = _written(diag)
+
+    _gate(diag, "V34")
+    with hook.frontend.submission("req-1") as owner:
+        assert owner.silent is True
+        assert hook.frontend._SUBMISSION.get().owner is owner
+        assert hook.frontend.current_submission_identity() is not None
+    assert written == []
+
+    _gate(diag, None)
+    with hook.frontend.submission("req-2") as owner:
+        assert owner.silent is False
+    assert written == ["api_summary"]
+
+
+def test_the_frontend_points_give_way_one_by_one(hooks):
+    diag, hook = hooks
+    _written(diag)
+    future = object()
+    watched: list = []
+    hook.frontend.watch_add_request_send = lambda f: watched.append(f)
+
+    _gate(diag, "V52")
+    assert hook.frontend.watched_send(True, future) is future
+    assert watched == []
+    _gate(diag, None)
+    assert hook.frontend.watched_send(True, future) is future
+    assert watched == [future]
+
+    processor = types.SimpleNamespace(process_inputs_async="upstream's own")
+    _gate(diag, "V53")
+    assert hook.frontend.with_context_snapshot_of(processor) == "upstream's own"
+
+    summary = diag.Batch("api_summary")
+    _gate(diag, "V54")
+    with diag.collect(summary):
+        hook.frontend.link_request_id(types.SimpleNamespace(request_id="r", external_req_id="e"))
+    assert summary.links == []
+    _gate(diag, None)
+    with diag.collect(summary):
+        hook.frontend.link_request_id(types.SimpleNamespace(request_id="r", external_req_id="e"))
+    assert [link["kind"] for link in summary.links] == ["request_id"]
+
+
+def test_the_add_send_stage_gives_way_and_the_request_is_still_sent(hooks):
+    """V40: the send itself is upstream's, so giving way measures nothing and sends as before."""
+    import asyncio
+
+    diag, hook = hooks
+    _written(diag)
+    sent: list = []
+
+    class _Client:
+        async def add_request_async(self, request):
+            sent.append(request)
+
+    engine = types.SimpleNamespace(engine_core=_Client())
+    request = types.SimpleNamespace(request_id="r1", pd_tokenization=None)
+    summary = diag.Batch("api_summary")
+
+    _gate(diag, "V40")
+    asyncio.run(hook.frontend.send_engine_request(engine, request, summary))
+    assert sent == [request]
+    assert summary.stages == {}
+
+    _gate(diag, None)
+    asyncio.run(hook.frontend.send_engine_request(engine, request, summary))
+    assert sent == [request, request]
+    assert list(summary.stages) == ["add_request"]
+
+
+def test_the_shared_output_task_is_left_to_the_node_side(hooks):
+    """V37: the task is still created, without this side detaching it from the submission."""
+    import asyncio
+
+    diag, hook = hooks
+
+    async def _run(point):
+        _gate(diag, point)
+
+        async def body():
+            return "done"
+
+        task = hook.frontend.shared_task(body())
+        return await task
+
+    assert asyncio.run(_run("V37")) == "done"
+    assert asyncio.run(_run(None)) == "done"
+
+
+def test_the_output_points_give_way(hooks):
+    diag, hook = hooks
+    written = _written(diag)
+
+    def update(new_token_ids, stop):
+        return None
+
+    _gate(diag, "V63")
+    assert hook.output.detokenize(_Untouched(), _Untouched(), update) is update
+    _gate(diag, None)
+    assert hook.output.detokenize(None, None, update) is not update
+
+    _gate(diag, "V68")
+    hook.output.finished_request_stats(_Untouched(), "r1", "stop", _Untouched())
+
+    summary = diag.Batch("api_summary")
+    _gate(diag, "V59")
+    with diag.collect(summary):
+        hook.output.link_engine_request(
+            "r1", types.SimpleNamespace(external_req_id="e"), None, 0
+        )
+    assert summary.links == []
+    assert written == []
+
+
+def test_the_request_summary_is_built_silent_and_keeps_its_counters(hooks):
+    """V58: the counters of the request's summary are written by the points of this side that stay,
+    so init_state builds it silent instead of giving way."""
+    diag, hook = hooks
+    written = _written(diag)
+    state = types.SimpleNamespace(stats=None)
+
+    _gate(diag, "V58")
+    hook.output.init_state(state, "r1", "e1", None, 0, True, None)
+    assert state.pd_batch.silent is True
+    assert state.pd_detokenize_ns == 0 and state.pd_terminal_emitted is False
+    state.pd_batch.finish(status="ok")
+    assert written == []
+
+    _gate(diag, None)
+    hook.output.init_state(state, "r1", "e1", None, 0, True, None)
+    assert state.pd_batch.silent is False
+    state.pd_batch.finish(status="ok")
+    assert written == ["api_summary"]
+
+
+def test_the_worker_points_give_way_and_the_call_itself_is_unwrapped(hooks):
+    diag, hook = hooks
+
+    def wait_for_save():
+        return None
+
+    _gate(diag, "V75")
+    assert hook.worker.save_wait(_Untouched(), wait_for_save, deferred=False) is wait_for_save
+    _gate(diag, None)
+    assert hook.worker.save_wait(None, wait_for_save, deferred=False) is not wait_for_save
+
+    def run(*args, **kwargs):
+        return "output"
+
+    _gate(diag, "V81")
+    for mode in hook.worker._MOVABLE_FORWARD_MODES:
+        assert hook.worker.forward(mode, run) is run
+    # The eager call of self.model stays in the image, so it keeps recording here.
+    assert hook.worker.forward("eager", run) is not run
+
+
+def test_the_sampling_points_answer_to_either_repository_s_key(hooks):
+    """V82 and the three anchors of NPUModelRunner.sample are one hook each: whichever key the list
+    names, this side gives way at the call the two repositories share."""
+    diag, hook = hooks
+
+    def sampler(*args, **kwargs):
+        return "sampled"
+
+    def compute_logits(*args, **kwargs):
+        return "logits"
+
+    runner = types.SimpleNamespace(_pd_device_stage=None)
+    for key in ("V82", "model_runner-06"):
+        _gate(diag, key)
+        assert hook.worker.sampling("sampler", sampler, runner) is sampler
+    _gate(diag, "model_runner-07")
+    assert hook.worker.sampling("rejection", sampler, runner) is sampler
+    assert hook.worker.sampling("sampler", sampler, runner) is not sampler
+    for key in ("V82", "model_runner-05"):
+        _gate(diag, key)
+        assert hook.worker.device_stage(runner, "lm_head", compute_logits) is compute_logits
+
+
+def test_the_sample_call_still_drops_the_execution_context_after_giving_way(hooks):
+    """V78: the scope is the node side's from then on, and the attribute the patch owns is still
+    cleared, since nothing of the node side can reach it."""
+    diag, hook = hooks
+    calls: list = []
+
+    class _Worker:
+        def sample_tokens(self, grammar_output, *args, **kwargs):
+            calls.append(diag.current().get("execution_id"))
+            return "sampled"
+
+    wrapper = types.SimpleNamespace(worker=_Worker(), _pd_worker_context={"execution_id": "e1"})
+
+    _gate(diag, "V78")
+    assert hook.worker.wrapper_sample(wrapper, None) == "sampled"
+    assert wrapper._pd_worker_context is None
+    assert calls == [None]
+
+    wrapper._pd_worker_context = {"execution_id": "e1"}
+    _gate(diag, None)
+    assert hook.worker.wrapper_sample(wrapper, None) == "sampled"
+    assert wrapper._pd_worker_context is None
+    assert calls == [None, "e1"]

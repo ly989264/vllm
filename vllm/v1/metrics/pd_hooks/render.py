@@ -56,7 +56,12 @@ def tokenize_skipped(prompt):
 
 
 def tokenization_boundary(prompt) -> dict[str, Any]:
-    """The boundary an engine input carries (BaseRenderer._pd_tokenization_boundary)."""
+    """The boundary an engine input carries (BaseRenderer._pd_tokenization_boundary).
+
+    V09 writes no record: the boundary is the state base the engine input carries from here to the
+    send stage of the frontend (V40), so it is not gated (C35, STAGE_B_GATING). A node wrapper of
+    process_for_engine(_async) reads the boundary built here instead of building its own.
+    """
     if "encoder_prompt" in prompt:
         parts = [prompt["encoder_prompt"], prompt["decoder_prompt"]]
         boundaries = [
@@ -81,6 +86,8 @@ def tokenization_boundary(prompt) -> dict[str, Any]:
 
 def reused_prompt_skipped(reuse_ids) -> None:
     """Decode-side token reuse: render and tokenize are both skipped."""
+    if diag.point_hooked("V12"):
+        return
     diag.emit(
         "render",
         status="skipped",
@@ -142,6 +149,9 @@ def with_tokenizer_boundary(build_tokens_prompt):
 def tokenize(source: str, tokenize_prompt):
     """One synchronous tokenizer call measured as a tokenize record."""
 
+    if diag.point_hooked("V08"):
+        return tokenize_prompt
+
     def call(*args, **kwargs):
         with diag.span("tokenize", source=source) as timing:
             prompt = tokenize_prompt(*args, **kwargs)
@@ -153,6 +163,9 @@ def tokenize(source: str, tokenize_prompt):
 
 def tokenize_async(source: str, tokenize_prompt_async):
     """One awaited tokenizer call measured as a tokenize record."""
+
+    if diag.point_hooked("V08"):
+        return tokenize_prompt_async
 
     async def call(*args, **kwargs):
         with diag.span("tokenize", source=source) as timing:
@@ -249,6 +262,10 @@ def harmony_rendered_boundary(engine_input) -> None:
 def tokenize_skipped_if_pretokenized(prompt):
     """BaseRenderer._tokenize_singleton_prompt(_async), before the tokenizer branch: a
     pretokenized or embeds input gets the skipped tokenize record (tokenize_skipped)."""
+    if diag.point_hooked("V07"):
+        # The node side records this point and puts the skipped boundary into the prompt it
+        # returns, so the engine input of V09 carries the same boundary as it does here.
+        return prompt
     if "prompt_token_ids" in prompt or "prompt_embeds" in prompt:
         return tokenize_skipped(prompt)
     return prompt
