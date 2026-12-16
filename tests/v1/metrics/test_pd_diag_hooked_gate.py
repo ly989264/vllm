@@ -562,7 +562,7 @@ def test_every_stage_b_anchor_has_one_of_the_three_answers_in_the_table(modules)
         assert kind in ("gate", "silent", "state"), note
         kinds[kind] = kinds.get(kind, 0) + 1
     assert len(diag.STAGE_B_GATING) == 41
-    assert kinds == {"gate": 29, "silent": 2, "state": 10}
+    assert kinds == {"gate": 30, "state": 11}
     # The three anchors of NPUModelRunner.sample record through this repository's helpers.
     assert {"model_runner-05", "model_runner-06", "model_runner-07"} <= set(
         diag.STAGE_B_GATING
@@ -671,23 +671,45 @@ def test_the_execution_count_stays_while_the_step_record_gives_way(hooks):
     assert summary.fields["request_ids"] == ["r1"]
 
 
-def test_the_submission_summary_is_built_silent_when_its_point_is_hooked(hooks):
-    """V34 is the state base of the frontend's own points (V35, V38, V39, V40 read the submission
-    from the context), so the summary is built and only its write is skipped."""
+def test_the_submission_is_handed_over_whole_when_its_point_is_hooked(hooks):
+    """V34: the node side's wrapper of add_request builds the summary and collects it, so this side
+    yields that summary instead of building a second, silent one. A second one would take the
+    stages and the links of the whole call with it and nothing would be written (R4)."""
     diag, hook = hooks
     written = _written(diag)
 
     _gate(diag, "V34")
-    with hook.frontend.submission("req-1") as owner:
-        assert owner.silent is True
-        assert hook.frontend._SUBMISSION.get().owner is owner
-        assert hook.frontend.current_submission_identity() is not None
-    assert written == []
+    node_owner = diag.Batch(
+        "api_summary",
+        scope="engine_submission",
+        submission_id="node-1",
+        external_req_id="req-1",
+    )
+    with diag.collect(node_owner):
+        with hook.frontend.submission("req-1") as owner:
+            assert owner is node_owner                  # no second summary of this side
+            assert diag.current_batch() is node_owner    # the stages stay where they are written
+            identity = hook.frontend.current_submission_identity()
+            assert identity["submission_id"] == "node-1"
+            hook.frontend.begin_fanout(types.SimpleNamespace(request_id="req-1"))
+            owner.add_stage("add_request", start_ns=1, end_ns=2)
+    assert node_owner.links == []                        # no self-link of a second submission
+    node_owner.finish(status="accepted")
+    assert written == ["api_summary"]
+    assert list(node_owner.stages) == ["add_request"]
 
     _gate(diag, None)
     with hook.frontend.submission("req-2") as owner:
+        assert owner.fields["scope"] == "engine_submission"
         assert owner.silent is False
-    assert written == ["api_summary"]
+    assert written == ["api_summary", "api_summary"]
+
+
+def test_the_submission_identity_is_none_without_a_submission_of_this_side(hooks):
+    diag, hook = hooks
+    _gate(diag, "V34")
+    assert hook.frontend.current_submission_identity() is None
+    hook.frontend.begin_fanout(types.SimpleNamespace(request_id="req-1"))
 
 
 def test_the_frontend_points_give_way_one_by_one(hooks):
@@ -790,25 +812,35 @@ def test_the_output_points_give_way(hooks):
     assert written == []
 
 
-def test_the_request_summary_is_built_silent_and_keeps_its_counters(hooks):
-    """V58: the counters of the request's summary are written by the points of this side that stay,
-    so init_state builds it silent instead of giving way."""
+def test_the_request_summary_is_still_written_when_v58_is_hooked(hooks):
+    """V58 initializes the request's state and records nothing. The terminal points that write and
+    close the summary (V60, V61, V62, V64) stay in the image for the whole of phase 1, so listing
+    V58 must not silence it: a silent summary would stop api_summary[request] altogether."""
     diag, hook = hooks
     written = _written(diag)
     state = types.SimpleNamespace(stats=None)
 
     _gate(diag, "V58")
     hook.output.init_state(state, "r1", "e1", None, 0, True, None)
-    assert state.pd_batch.silent is True
-    assert state.pd_detokenize_ns == 0 and state.pd_terminal_emitted is False
-    state.pd_batch.finish(status="ok")
-    assert written == []
-
-    _gate(diag, None)
-    hook.output.init_state(state, "r1", "e1", None, 0, True, None)
     assert state.pd_batch.silent is False
-    state.pd_batch.finish(status="ok")
-    assert written == ["api_summary"]
+    hook.output.emit_request_terminal(state, "stream_finished")
+    assert written == ["api_summary"]                   # the in-place terminal still writes
+    assert state.pd_batch.closed is True
+
+
+def test_the_terminal_points_do_not_raise_without_the_state_of_v58(hooks):
+    """Stage B deletes V58 and V67 and keeps the terminal points: without the state base they write
+    nothing instead of raising into the output handler (C35)."""
+    diag, hook = hooks
+    written = _written(diag)
+    _gate(diag, None)
+    bare = types.SimpleNamespace(stats=None)
+
+    hook.output.emit_request_terminal(bare, "stream_finished")
+    hook.output.finish_request(bare)
+    hook.output.terminal_failed(bare, RuntimeError("boom"))
+    assert written == []
+    assert bare.pd_terminal_status == "error"           # the status of a failure is still kept
 
 
 def test_the_worker_points_give_way_and_the_call_itself_is_unwrapped(hooks):
@@ -878,3 +910,64 @@ def test_the_sample_call_still_drops_the_execution_context_after_giving_way(hook
     assert hook.worker.wrapper_sample(wrapper, None) == "sampled"
     assert wrapper._pd_worker_context is None
     assert calls == [None, "e1"]
+
+
+def test_the_lookup_of_the_image_does_not_raise_when_the_step_is_the_node_side_s(hooks):
+    """V20 alone: the step is not decorated here, so nothing of this side initializes the external
+    lookup counters, and the lookup of V29 still runs in the image. It must measure and return, not
+    raise into Scheduler.schedule (C20 stage A, G4, G5)."""
+    diag, hook = hooks
+
+    def schedule(sched, *args, **kwargs):
+        return "scheduler output"
+
+    schedule.__module__ = "vllm.v1.core.sched.scheduler"
+    schedule.__qualname__ = "Scheduler.schedule"
+
+    _gate(diag, "V20")
+    assert hook.scheduler.schedule_scope(schedule) is schedule
+
+    sched = types.SimpleNamespace()                      # a scheduler whose step never ran here
+    with hook.scheduler.external_lookup(sched):
+        pass
+    assert sched._pd_external_lookup_calls == 1
+    assert sched._pd_external_lookup_ns >= 0
+
+    # With a summary collected the stage is added as usual, and without one nothing is.
+    summary = diag.Batch("core_summary")
+    with diag.collect(summary):
+        with hook.scheduler.external_lookup(sched):
+            pass
+    assert list(summary.stages) == ["lookup"]
+    assert sched._pd_external_lookup_calls == 2
+
+
+def test_the_external_lookup_counters_are_initialized_with_the_decode_state(hooks):
+    """V21 is the state base: the counters are set up when the scheduler is built, not only at the
+    start of a step this side decorates."""
+    diag, hook = hooks
+    sched = types.SimpleNamespace()
+    config = types.SimpleNamespace(kv_transfer_config=None)
+    hook.scheduler.init_decode(sched, config)
+    assert sched._pd_external_lookup_ns == 0
+    assert sched._pd_external_lookup_calls == 0
+    assert sched._pd_kv_ready_open == []
+
+
+def test_the_execution_count_does_not_raise_without_a_summary(hooks):
+    """after_schedule runs in the image when V20 is the node side's: no summary is collected then
+    and the field it would carry is simply not written."""
+    diag, hook = hooks
+
+    class _Request:
+        pd_execution_id = None
+        pd_executions = 0
+        pd_decode_steps = 0
+        num_computed_tokens = 4
+        num_prompt_tokens = 2
+
+    sched = types.SimpleNamespace(requests={"r1": _Request()})
+    output = types.SimpleNamespace(pd_execution_id="e1")
+    _gate(diag, "V20")
+    hook.scheduler.after_schedule(sched, {"r1": 3}, {}, output, [], 3)
+    assert sched.requests["r1"].pd_executions == 1

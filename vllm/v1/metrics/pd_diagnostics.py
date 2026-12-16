@@ -295,7 +295,11 @@ HOOKED_ANCHORS: dict[tuple[str, str], str] = {
 #: and a helper that only records returns without recording.
 #: ``silent:`` the construct builds a summary that other points of this side read, so the state is
 #: still built and only the write is skipped (Batch(hooked_point=...), P9). The node side reuses the
-#: identity of that summary instead of minting its own.
+#: identity of that summary instead of minting its own. No anchor of phase 1 is answered this way:
+#: a summary whose record is written by a point that stays in the image must not be silenced, and
+#: one the node side takes over whole is given way instead, so that the stages and links collected
+#: during the call reach the summary that is actually written (R4). Coupling group 6, whose points
+#: are not of phase 1, is the one place the mechanism is used (pd_hooks/engine.py).
 #: ``state:`` the anchor writes nothing but the single state base of C35 (an identifier, a context,
 #: a counter, a field declaration). It is not gated: a later batch's node wrapper reads that state
 #: instead of writing its own, exactly as C35 rules for coupling group 6, and gating it would leave
@@ -318,7 +322,7 @@ STAGE_B_GATING: dict[str, str] = {
     "V25": "state: the request identity and the queue start of Scheduler.add_request",
     "V27": "gate: scheduler.kv_ready_promoted",
     "V29": "gate: scheduler.lookup",
-    "V34": "silent: frontend.api_submission; state: frontend.default_tokenization",
+    "V34": "gate: frontend.api_submission; state: frontend.default_tokenization",
     "V35": "state: the identity of frontend.current_submission_identity",
     "V37": "gate: frontend.shared_task",
     "V38": "state: the child identity of frontend.fanout_child",
@@ -329,7 +333,7 @@ STAGE_B_GATING: dict[str, str] = {
     "V53": "gate: frontend.with_context_snapshot_of",
     "V54": "gate: frontend.link_request_id",
     "V57": "gate: output.outputs_scope (by anchor)",
-    "V58": "silent: output.init_state; state: output.link_stats",
+    "V58": "state: the request's summary, written and closed by the in-place V60, V61, V62, V64",
     "V59": "gate: output.link_engine_request",
     "V63": "gate: output.detokenize",
     "V67": "state: the RequestStateStats.pd_batch field, written by V58",

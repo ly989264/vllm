@@ -43,14 +43,16 @@ _IDENTITY_KEYS = (
 @contextmanager
 def api_submission(request_id: str, *, stream_input: bool = False):
     """Close only this frontend lifecycle, never await later request evidence."""
+    if not stream_input and diag.point_hooked("V34"):
+        # The node side's wrapper of add_request owns the submission from here on: it builds the
+        # summary and collects it, so this side yields that summary and builds no second one. A
+        # silent summary of its own would take the stages and links of the whole call with it (R4).
+        yield diag.current_batch()
+        return
     frontend = diag.current_batch()
     submission_id = diag.new_id("api_submission")
     owner = diag.Batch(
         "api_summary",
-        # V34: when the node side records the submission of add_request, this summary is still
-        # built and still carries the submission the calls below read; only its write is skipped,
-        # and the node side reuses this identity instead of minting its own (P9, C35).
-        hooked_point=None if stream_input else "V34",
         scope="engine_input" if stream_input else "engine_submission",
         external_req_id=request_id,
         submission_id=submission_id,
@@ -340,7 +342,7 @@ def api_submission_scope(add_request):
             try:
                 return await add_request(self, request_id, *args, **kwargs)
             except BaseException as exc:
-                if state.fanout_parent is not None:
+                if state is not None and state.fanout_parent is not None:
                     record_failure(self, state.fanout_parent, exc)
                 raise
 
@@ -364,17 +366,25 @@ def stream_input_scope(request_id: str):
 
 def current_submission_identity() -> dict[str, Any] | None:
     """Identity of an EngineCoreRequest passed in directly, from the current submission."""
-    return submission_identity(_SUBMISSION.get().owner)
+    state = _SUBMISSION.get()
+    if state is None or state.owner is None:
+        # No submission of this side: V34 records on the node side, which carries the identity.
+        return None
+    return submission_identity(state.owner)
 
 
 def begin_fanout(parent_request) -> None:
     """add_request, n>1: the children share the accounting of their input boundary.
+
+    Nothing to mark when the submission is the node side's (V34): the fan-out is recorded there.
 
     V39 writes no record: the accounting and the fan-out mark are the state base the send stage
     (V40) and the failure terminal read, so they are not gated (C35, STAGE_B_GATING). V35 and V38,
     which only build identities, are kept for the same reason.
     """
     state = _SUBMISSION.get()
+    if state is None:
+        return
     state.accounted = {}
     state.fanout_parent = parent_request.request_id
 

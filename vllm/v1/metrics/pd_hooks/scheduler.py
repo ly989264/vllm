@@ -127,10 +127,15 @@ def init_decode(sched, vllm_config) -> None:
 
     Decided once, after the KV connector and vllm-ascend's config are set up.
     """
-    # V21 writes no record: _pd_decode and _pd_kv_ready_open are the state base every kv_ready
-    # point of this side reads, so they are not gated (C35, STAGE_B_GATING).
+    # V21 writes no record: _pd_decode, _pd_kv_ready_open and the external lookup counters are the
+    # state base every kv_ready point and the lookup stage of this side read, so they are not gated
+    # (C35, STAGE_B_GATING). The counters are initialized here and not only at the start of a
+    # decorated step: with V20 recording on the node side the step is not decorated here, and the
+    # lookup of V29 still runs in the image and still adds to them.
     sched._pd_decode = diag.is_pd_decode(vllm_config)
     sched._pd_kv_ready_open = []
+    sched._pd_external_lookup_ns = 0
+    sched._pd_external_lookup_calls = 0
 
 
 def schedule_scope(schedule):
@@ -241,15 +246,24 @@ class external_lookup:
             lookup_status = _status_of(exc)
             lookup_error = type(exc).__name__
         lookup_end = time.monotonic_ns()
-        self.sched._pd_external_lookup_ns += lookup_end - self.start
-        self.sched._pd_external_lookup_calls += 1
-        diag.current_batch().add_stage(
-            "lookup",
-            start_ns=self.start,
-            end_ns=lookup_end,
-            status=lookup_status,
-            error_type=lookup_error,
+        # A scheduler built before this version, or one whose step is not decorated here because
+        # V20 records on the node side, has no counters of its own: the lookup still measures, and
+        # the step that reads them is not this side's (C35, G4, G5).
+        self.sched._pd_external_lookup_ns = (
+            getattr(self.sched, "_pd_external_lookup_ns", 0) + lookup_end - self.start
         )
+        self.sched._pd_external_lookup_calls = (
+            getattr(self.sched, "_pd_external_lookup_calls", 0) + 1
+        )
+        batch = diag.current_batch()
+        if batch is not None:
+            batch.add_stage(
+                "lookup",
+                start_ns=self.start,
+                end_ns=lookup_end,
+                status=lookup_status,
+                error_type=lookup_error,
+            )
         return False
 
 
@@ -275,7 +289,9 @@ def after_schedule(
         ):
             request.pd_decode_steps += 1
     if not diag.point_hooked("V23"):
-        diag.current_batch().update(request_ids=list(num_scheduled_tokens))
+        batch = diag.current_batch()
+        if batch is not None:
+            batch.update(request_ids=list(num_scheduled_tokens))
 
 
 def add_request_identity(sched, request) -> None:

@@ -25,7 +25,13 @@ from vllm.v1.metrics import pd_diagnostics as diag
 def init_state(
     self, request_id, external_req_id, parent_req, request_index, log_stats, pd_identity
 ) -> None:
-    """RequestState.__init__: the request's api_summary[request] batch and counters."""
+    """RequestState.__init__: the request's api_summary[request] batch and counters.
+
+    V58 writes no record: this summary is the state base the terminal points that stay in the image
+    for the whole of phase 1 (V60, V61, V62, V64, tier 3) write and close, so it is neither gated
+    nor built silent (C35, STAGE_B_GATING). Silencing it here would stop the request's summary
+    altogether, since the hook of V58 runs only when the request is created.
+    """
     identity = {
         "observation_id": (
             pd_identity.get("observation_id")
@@ -44,10 +50,6 @@ def init_state(
     }
     self.pd_batch = diag.Batch(
         "api_summary",
-        # V58: when the node side records the request's summary, this one is still built and still
-        # carries the counters the detokenize and terminal points of this side write; only its
-        # write is skipped, and the node side reuses this identity (P9, C35).
-        hooked_point="V58",
         scope="request",
         official_status="unavailable" if log_stats else "missing",
         **identity,
@@ -152,7 +154,9 @@ def terminal_failed(req_state, exc: BaseException) -> None:
         or isinstance(exc, GeneratorExit)
         else "error"
     )
-    req_state.pd_batch.update(error_type=type(exc).__name__)
+    owner = getattr(req_state, "pd_batch", None)
+    if owner is not None:
+        owner.update(error_type=type(exc).__name__)
 
 
 def emit_request_terminal(
@@ -162,11 +166,13 @@ def emit_request_terminal(
     *,
     finish: bool = True,
 ) -> None:
-    if req_state.pd_terminal_emitted:
+    owner = getattr(req_state, "pd_batch", None)
+    if owner is None or getattr(req_state, "pd_terminal_emitted", True):
+        # No state base of V58 in this image, or the terminal was recorded already: with the state
+        # gone the node side owns this request's summary, and nothing is written here (C35).
         return
     req_state.pd_terminal_emitted = True
     req_state.pd_terminal_status = status
-    owner = req_state.pd_batch
     owner.add_stage(
         "detokenize",
         duration_ns=req_state.pd_detokenize_ns
@@ -211,8 +217,11 @@ def rejected(req_state, error) -> None:
 
 
 def finish_request(req_state) -> None:
+    owner = getattr(req_state, "pd_batch", None)
+    if owner is None:
+        return
     status = req_state.pd_terminal_status
-    req_state.pd_batch.finish(
+    owner.finish(
         status=status,
         complete=status not in ("error", "abort", "cancelled"),
         completion="request_state_terminal",
