@@ -34,6 +34,16 @@ if TYPE_CHECKING:
 # The startup line keeps the logger of vllm.v1.engine.core.
 logger = init_logger("vllm.v1.engine.core")
 
+# The EngineCore cross-layer state: the decorated steps (V44), the scheduling call (V46), the step's
+# host duration (V47) and the output identity (V48) all write the step frame and the queued map that
+# the permanently in-place resume (V49) and complete_popped (V50) read. They are one coupling group
+# (C34 group 6): all of them record on the node side or none of them does, and when the group's
+# circuit breaker trips the in-place readers are bypassed with the rest (C35, G5).
+GROUP_STEP_FRAME = "group:engine_step_frame"
+_GROUP_STEP_FRAME_POINTS = ("V44", "V46", "V47", "V48")
+_V49 = "V49"
+_V50 = "V50"
+
 
 def _status_of(exc: BaseException) -> str:
     return (
@@ -120,6 +130,10 @@ def attach_output_identity(
 def schedule(self) -> tuple[SchedulerOutput, diag.Batch]:
     summary = diag.Batch(
         "core_summary",
+        # P9: with this group moved out, the step's summary is still built and still carries the
+        # state the in-place readers need; only its record is left to the node side.
+        hooked_point=_GROUP_STEP_FRAME_POINTS,
+        hooked_group=GROUP_STEP_FRAME,
         scope="execution",
         request_id=None,
         observation_id=None,
@@ -259,7 +273,9 @@ def _enter(frame: _StepFrame, self, output, summary) -> None:
     frame.stack = stack
 
 
-def _close(frame: _StepFrame, exc: BaseException | None = None) -> None:
+def _close(frame: _StepFrame | None, exc: BaseException | None = None) -> None:
+    if frame is None:               # no step frame: the callers report the skip, see resume()
+        return
     stack, frame.stack = frame.stack, None
     if stack is not None:
         if exc is None:
@@ -322,22 +338,50 @@ def step_output_ready(self, scheduler_output) -> None:
 
 
 def resume(self, scheduler_output) -> None:
-    """step_with_batch_queue, after the pop: the popped output's execution scope."""
+    """step_with_batch_queue, after the pop: the popped output's execution scope.
+
+    V49 stays in place in core.py, so it reads state that the rest of its coupling group writes. With
+    the frame or the mapping missing it writes a self-check record and skips, instead of raising
+    AttributeError or KeyError into the engine step (C35, C34 group 6)."""
     frame = _FRAME.get()
+    if frame is None:
+        diag.note_selfcheck(_V49, "no step frame")
+        return
     _close(frame)
-    frame.completed = _queued(self)[id(scheduler_output)][1]
+    if diag.bypassed(_V49, GROUP_STEP_FRAME):
+        return
+    entry = _queued(self).get(id(scheduler_output))
+    if entry is None:
+        diag.note_selfcheck(_V49, "popped output not registered")
+        return
+    frame.completed = entry[1]
     _enter(frame, self, scheduler_output, frame.completed)
 
 
 def complete_popped(self, scheduler_output, deferred_scheduler_output) -> None:
     """step_with_batch_queue, after the popped output is processed: its summary is
-    complete; a deferred sample runs in the scope of the step just scheduled."""
+    complete; a deferred sample runs in the scope of the step just scheduled.
+
+    V50 stays in place as well, and skips in the same way when what it reads is not there."""
     frame = _FRAME.get()
+    if frame is None:
+        diag.note_selfcheck(_V50, "no step frame")
+        return
     _close(frame)
-    frame.completed.finish()
-    _queued(self).pop(id(scheduler_output), None)
+    queued = _queued(self)
+    if diag.bypassed(_V50, GROUP_STEP_FRAME):
+        queued.pop(id(scheduler_output), None)
+        return
+    if frame.completed is not None:
+        frame.completed.finish()
+    else:
+        diag.note_selfcheck(_V50, "no summary for the popped output")
+    queued.pop(id(scheduler_output), None)
     if deferred_scheduler_output is not None:
-        _enter(frame, self, deferred_scheduler_output, frame.submitted)
+        if frame.submitted is not None:
+            _enter(frame, self, deferred_scheduler_output, frame.submitted)
+        else:
+            diag.note_selfcheck(_V50, "no summary for the deferred output")
 
 
 def step_scope(step):

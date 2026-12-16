@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import sys
 import threading
@@ -174,6 +175,164 @@ def log_diag_level(log: logging.Logger, role: str) -> None:
         log.info("PD_DIAG_STARTUP diag level=%d source=%s", level, source)
     except Exception:
         pass
+
+
+# ------------------------------------------------------------------ the gate (P9, C35)
+#
+# PD_DIAG_HOOKED lists the hook identifiers and coupling group numbers whose recording has
+# been moved out of these files and into the node side wrapping package in this round. A
+# point on that list does not record here: the control flow is unchanged and only the
+# record is skipped, so that exactly one of the two sides records it (R4, P6). The
+# parsing follows PD_DIAG_LEVEL: read on first use in this process and kept, and anything
+# invalid falls back to the default. The default is the empty list, which leaves every
+# point recording here, and the node side falls back the same way.
+#
+# A list that names only part of a coupling group is taken to name the whole group (C34:
+# a group is the smallest unit that moves). HOOKED_GROUPS below is this side's single copy
+# of the membership table; the node side keeps its own in pd_diag_hooks/groups.py and the
+# two are compared by the lab check, since image and node files are delivered apart.
+
+HOOKED_ENV = "PD_DIAG_HOOKED"
+
+#: coupling group identifier -> its members, by anchor identifier.
+HOOKED_GROUPS: dict[str, frozenset[str]] = {
+    # C34 group 6: V44, V46, V48 with the in-place V49, V50 and the tier-3 V47 share
+    # _FRAME and _pd_queued in pd_hooks/engine.py.
+    "group:engine_step_frame": frozenset(
+        {"V44", "V46", "V47", "V48", "V49", "V50"}
+    ),
+}
+
+_HOOKED_ENTRY = re.compile(r"\A[A-Za-z0-9_.:-]+\Z")
+_HOOKED: frozenset[str] | None = None
+_HOOKED_SOURCE = "default"
+
+
+def parse_hooked_points(raw: str | None) -> tuple[frozenset[str], str]:
+    """PD_DIAG_HOOKED to (points, source). Unset or empty: empty, "default". A comma
+    separated list of well formed entries: those entries, "env". Anything else: empty,
+    "invalid". Empty entries ("a,,b") are left out and do not make the value invalid."""
+    if raw is None or raw.strip() == "":
+        return frozenset(), "default"
+    entries: list[str] = []
+    for part in raw.split(","):
+        entry = part.strip()
+        if entry == "":
+            continue
+        if not _HOOKED_ENTRY.match(entry):
+            return frozenset(), "invalid"
+        entries.append(entry)
+    if not entries:
+        return frozenset(), "default"
+    return frozenset(entries), "env"
+
+
+def hooked_points() -> frozenset[str]:
+    """The list in effect in this process, read on first use."""
+    global _HOOKED, _HOOKED_SOURCE
+    value = _HOOKED
+    if value is None:
+        try:
+            raw = os.environ.get(HOOKED_ENV)
+        except Exception:
+            raw = None
+        value, _HOOKED_SOURCE = parse_hooked_points(raw)
+        _HOOKED = value
+    return value
+
+
+def hooked_source() -> str:
+    hooked_points()
+    return _HOOKED_SOURCE
+
+
+def point_hooked(*points: str | None, group: str | None = None) -> bool:
+    """Whether this point records on the node side instead of here. True when any of the
+    identifiers is listed, when its coupling group is listed, or when the list names
+    another member of that group (the whole group moves together)."""
+    try:
+        listed = hooked_points()
+        if not listed:
+            return False
+        for point in points:
+            if point and point in listed:
+                return True
+        if group and group in listed:
+            return True
+        resolved = group
+        if resolved is None:
+            for point in points:
+                for name, members in HOOKED_GROUPS.items():
+                    if point and point in members:
+                        resolved = name
+                        break
+                if resolved is not None:
+                    break
+        if resolved is None:
+            return False
+        if resolved in listed:
+            return True
+        return bool(HOOKED_GROUPS.get(resolved, frozenset()) & listed)
+    except Exception:
+        return False
+
+
+# The node side hands these two over as soon as this module is imported; without the node
+# files they stay None and this module behaves exactly as it did before.
+_BYPASS_QUERY = None
+_SELFCHECK_SINK = None
+
+
+def set_bypass_query(query) -> None:
+    """Register the node side's coupling group bypass: query(point, group=None) -> bool.
+    A point whose group has tripped (G5) stops recording here as well, so that the readers
+    of one shared piece of process state are bypassed together (C34 group 6, C35)."""
+    global _BYPASS_QUERY
+    _BYPASS_QUERY = query
+
+
+def set_selfcheck_sink(sink) -> None:
+    """Register where a silent skip of a permanently in-place point is reported:
+    sink(point, reason) -> None. Without it the skip is counted here and logged once."""
+    global _SELFCHECK_SINK
+    _SELFCHECK_SINK = sink
+
+
+def bypassed(point: str | None, group: str | None = None) -> bool:
+    """Whether this point is bypassed by the node side's circuit breaker."""
+    query = _BYPASS_QUERY
+    if query is None:
+        return False
+    try:
+        return bool(query(point, group))
+    except Exception:
+        return False
+
+
+_SELFCHECK_COUNTS: dict[str, int] = {}
+
+
+def note_selfcheck(point: str, reason: str) -> None:
+    """A permanently in-place point skipped silently: it is reported instead of raising
+    into the engine step (C35). Never raises. Without a sink the first occurrence of each
+    reason is logged and the rest are counted."""
+    try:
+        sink = _SELFCHECK_SINK
+        if sink is not None:
+            sink(point, reason)
+            return
+        key = f"{point}:{reason}"
+        seen = _SELFCHECK_COUNTS.get(key, 0)
+        _SELFCHECK_COUNTS[key] = seen + 1
+        if seen == 0:
+            _LOG.info("PD_DIAG_HOOKS skip %s %s", point, reason)
+    except Exception:
+        pass
+
+
+def selfcheck_counts() -> dict[str, int]:
+    """The skips counted here, for the lab check."""
+    return dict(_SELFCHECK_COUNTS)
 
 
 def decide_kv_load_submit(vllm_config: Any) -> bool:
@@ -609,10 +768,23 @@ def _no_batch() -> None:
 class Batch:
     """One original lifecycle's bounded timing/identity accumulator."""
 
-    def __init__(self, event: str, **identity: Any):
+    def __init__(
+        self,
+        event: str,
+        *,
+        hooked_point: tuple[str, ...] | str | None = None,
+        hooked_group: str | None = None,
+        **identity: Any,
+    ):
         if event not in _SUMMARIES:
             raise ValueError(f"Not a compact summary type: {event}")
         self.event = event
+        # P9: when the points that produce this summary record on the node side, the summary
+        # is still built and still carries the step's state, and only the write is skipped.
+        points = (hooked_point,) if isinstance(hooked_point, str) else (hooked_point or ())
+        self.silent = bool(
+            (points or hooked_group) and point_hooked(*points, group=hooked_group)
+        )
         self.fields = {**current(), **identity}
         self.stages: dict[str, dict[str, Any]] = {}
         self.links: list[dict[str, Any]] = []
@@ -766,6 +938,8 @@ class Batch:
                 ),
                 "dropped_observations": self._dropped,
             }
+        if self.silent:
+            return                  # recorded on the node side in this round (P9)
         _write(self.event, values)
 
 
