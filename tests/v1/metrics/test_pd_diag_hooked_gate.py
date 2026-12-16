@@ -134,6 +134,18 @@ def test_naming_part_of_a_group_names_the_whole_group(modules):
     assert diag.point_hooked("V16") is False
 
 
+def test_the_closure_of_a_group_is_written_to_the_self_check_once(modules):
+    """C5: the node side writes `group_closure`, and so does this side, so that the lab can compare
+    what the two sides made of one list."""
+    diag, _ = modules
+    _gate(diag, "V46")
+    assert diag.point_hooked("V49") is True
+    assert diag.point_hooked("V50") is True
+    entries = [key for key in diag.selfcheck_counts() if "group_closure" in key]
+    assert entries == ["group:engine_step_frame:group_closure listed=V46"]
+    assert diag.selfcheck_counts()[entries[0]] == 1
+
+
 def test_the_membership_table_matches_the_group_of_the_engine_path(modules):
     diag, engine = modules
     assert engine.GROUP_STEP_FRAME in diag.HOOKED_GROUPS
@@ -313,3 +325,188 @@ def test_a_skip_without_a_sink_is_counted_here(modules):
     engine.resume(_Engine(), _Output())
     engine.resume(_Engine(), _Output())
     assert diag.selfcheck_counts()["V49:no step frame"] == 2
+
+
+# ------------------------------------------------------- the anchor map of the hook decorators
+
+#: The seven coupling groups of C34, group 5 split per pending table. The node package and
+#: vllm_ascend keep the same table; any drift between the three breaks this test on one side and
+#: the matching test on the other (R4: a group half switched records on neither side).
+CANONICAL_GROUPS = {
+    "group:scheduler_output_execution_id": {"V19", "V24", "recompute_scheduler-05"},
+    "group:pool_execution_id": {
+        "metadata-06",
+        "metadata-07",
+        "metadata-08",
+        "metadata-09",
+        "metadata-10",
+        "metadata-11",
+        "pool_scheduler-02",
+        "pool_scheduler-03",
+    },
+    "group:submission_start": {"V36", "V55"},
+    "group:candidate_wait": {"V22", "recompute_scheduler-03"},
+    "group:pool_pending": {
+        "kv_transfer-02",
+        "kv_transfer-03",
+        "kv_transfer-04",
+        "kv_transfer-06",
+    },
+    "group:hybrid_request_tasks": {
+        "mooncake_hybrid_connector-04",
+        "mooncake_hybrid_connector-05",
+        "mooncake_hybrid_connector-13",
+        "mooncake_hybrid_connector-18",
+    },
+    "group:engine_step_frame": {"V44", "V46", "V47", "V48", "V49", "V50"},
+    "group:harmony_render": {"V13", "V14"},
+}
+
+
+def test_the_group_table_holds_all_seven_coupling_groups(modules):
+    """C34 and C20: the gate image is frozen in batch 0, so every group of the first round is in
+    the table from the start, cross-repository members included."""
+    diag, _ = modules
+    assert {name: set(members) for name, members in diag.HOOKED_GROUPS.items()} == (
+        CANONICAL_GROUPS
+    )
+
+
+def test_an_anchor_is_resolved_by_the_function_the_hook_is_applied_to(modules):
+    """One decorator serves several anchors, so the gate is decided by the decorated function."""
+    diag, _ = modules
+
+    def fake(self):
+        return None
+
+    fake.__module__ = "vllm.v1.worker.gpu.kv_connector"
+    fake.__qualname__ = "ActiveKVConnector._start_load_kv"
+    assert diag.anchor_of(fake) == "V73"
+    fake.__module__ = "vllm_ascend.hisparse.pcp"
+    fake.__qualname__ = "PCPHiSparseConnector._start_load_kv"
+    assert diag.anchor_of(fake) == "pcp-02"      # the Ascend override of the same decorator
+
+
+def test_the_hook_gives_way_only_for_the_anchors_that_are_listed(modules):
+    diag, _ = modules
+
+    def fake(self):
+        return None
+
+    fake.__module__ = "vllm.v1.request"
+    fake.__qualname__ = "Request.update_block_hashes"
+    _gate(diag, None)
+    assert diag.hooked_decoration(fake) is False      # nothing listed: the patch records
+    _gate(diag, "V70")
+    assert diag.hooked_decoration(fake) is True
+    _gate(diag, "V57")
+    assert diag.hooked_decoration(fake) is False      # another point of the same process
+
+
+def test_an_anchor_missing_from_the_map_is_recorded_instead_of_recording_twice(modules):
+    """A hole in the map must be visible: without it the point would record on both sides."""
+    diag, _ = modules
+
+    def fake(self):
+        return None
+
+    fake.__module__ = "vllm.v1.worker.gpu.model_runner"
+    fake.__qualname__ = "GPUModelRunner.not_an_anchor"
+    _gate(diag, "V70")
+    assert diag.hooked_decoration(fake) is False
+    assert diag.selfcheck_counts() == {
+        "GPUModelRunner.not_an_anchor:anchor not in HOOKED_ANCHORS": 1
+    }
+
+
+def test_every_point_of_the_c32_whitelist_of_this_repository_is_in_the_map(modules):
+    """The 16 points of C32 that this repository implements, each with every anchor of it: the
+    gate image must cover all of them before it is frozen (C20)."""
+    diag, _ = modules
+    counted: dict[str, int] = {}
+    for anchor in diag.HOOKED_ANCHORS.values():
+        counted[anchor] = counted.get(anchor, 0) + 1
+    assert counted["V06"] == 3
+    assert counted["V16"] == 6
+    assert counted["V73"] == 3
+    assert counted["V77"] == 2
+    for point in ("V57", "V70"):
+        assert counted[point] == 1
+    assert {"pcp-02", "pcp-03"} <= set(diag.HOOKED_ANCHORS.values())
+
+
+# ------------------------------------------------------------------ C34 group 7 (V13 and V14)
+
+@pytest.fixture
+def render(modules):
+    """pd_hooks/render.py on top of the stubbed module tree."""
+    diag, _ = modules
+    module = _load(
+        "vllm.v1.metrics.pd_hooks.render", _METRICS / "pd_hooks" / "render.py"
+    )
+    return diag, module
+
+
+def test_group_seven_records_on_one_side_only(render):
+    diag, module = render
+    _gate(diag, None)
+    rendered = module.harmony_render(lambda messages: [1, 2, 3], ["m"])
+    assert rendered == [1, 2, 3]
+    assert module._HARMONY_RENDER.get() is not None      # the patch keeps the timing
+
+    _gate(diag, "V13")                                    # the group closes over V14 as well
+    module._HARMONY_RENDER.set(None)
+    rendered = module.harmony_render(lambda messages: [4], ["m"])
+    assert rendered == [4]                                # the render itself still runs
+    assert module._HARMONY_RENDER.get() is None           # and nothing was recorded here
+
+
+def test_the_reader_of_group_seven_survives_a_missing_timing(render):
+    """C34 group 7: V13 gone and V14 left would read None and raise. With the guard the boundary
+    is skipped and the skip is recorded, so the group is a silent one from batch 0 on."""
+    diag, module = render
+    _gate(diag, None)
+    module._HARMONY_RENDER.set(None)
+    engine_input: dict = {}
+    module.harmony_rendered_boundary(engine_input)
+    assert engine_input == {}
+    assert diag.selfcheck_counts() == {"V14:no harmony render timing": 1}
+
+
+def test_the_reader_of_group_seven_is_skipped_when_the_group_is_hooked(render):
+    diag, module = render
+    _gate(diag, "V14")
+    module._HARMONY_RENDER.set({"end_ns": 5})
+    engine_input: dict = {}
+    module.harmony_rendered_boundary(engine_input)
+    assert engine_input == {}                             # the node side writes the boundary
+    assert module._HARMONY_RENDER.get() == {"end_ns": 5}  # and the timing is left untouched
+
+
+def test_the_boundary_is_written_on_the_normal_path(render):
+    diag, module = render
+    _gate(diag, None)
+    module._HARMONY_RENDER.set({"end_ns": 7})
+    engine_input: dict = {}
+    module.harmony_rendered_boundary(engine_input)
+    assert engine_input["pd_tokenization"]["end_ns"] == 7
+    assert engine_input["pd_tokenization"]["status"] == "fused"
+
+
+def test_a_gated_decorator_returns_the_function_unchanged(render):
+    """What the gate does at an anchor: the decorator is applied but adds nothing, so the upstream
+    anchor line stays and the control flow is the unwrapped one (P9)."""
+    diag, module = render
+
+    def render_prompts(self, prompts):
+        return list(prompts)
+
+    render_prompts.__module__ = "vllm.renderers.base"
+    render_prompts.__qualname__ = "BaseRenderer.render_prompts"
+
+    _gate(diag, None)
+    wrapped = module.render_scope("render_prompts")(render_prompts)
+    assert wrapped is not render_prompts                  # the patch records here
+
+    _gate(diag, "V06")
+    assert module.render_scope("render_prompts")(render_prompts) is render_prompts

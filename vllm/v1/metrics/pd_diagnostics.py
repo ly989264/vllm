@@ -194,13 +194,95 @@ def log_diag_level(log: logging.Logger, role: str) -> None:
 
 HOOKED_ENV = "PD_DIAG_HOOKED"
 
-#: coupling group identifier -> its members, by anchor identifier.
+#: coupling group identifier -> its members, by anchor identifier. All seven groups of C34 are
+#: listed, cross-repository members included: a list that names a member of a group switches the
+#: whole group, and a group whose other half lives in vllm-ascend can only be closed over here if
+#: that half is named here too. The same table is kept by the node package (pd_diag_hooks/groups.py)
+#: and by vllm_ascend.pd_diag_gate; the lab check compares the three.
 HOOKED_GROUPS: dict[str, frozenset[str]] = {
+    # C34 group 1: the SchedulerOutput.pd_execution_id field, read without a default by
+    # pd_hooks/worker.py:149 and by RecomputeScheduler in the Ascend repository.
+    "group:scheduler_output_execution_id": frozenset(
+        {"V19", "V24", "recompute_scheduler-05"}
+    ),
+    # C34 group 2: inherit_execution_id in the Ascend pool connector, producer and readers.
+    "group:pool_execution_id": frozenset(
+        {
+            "metadata-06",
+            "metadata-07",
+            "metadata-08",
+            "metadata-09",
+            "metadata-10",
+            "metadata-11",
+            "pool_scheduler-02",
+            "pool_scheduler-03",
+        }
+    ),
+    # C34 group 3: the submission start of a streaming input.
+    "group:submission_start": frozenset({"V36", "V55"}),
+    # C34 group 4: the candidate wait start, whose second reader is the Ascend scheduler.
+    "group:candidate_wait": frozenset({"V22", "recompute_scheduler-03"}),
+    # C34 group 5, one group per pending table of the Ascend repository.
+    "group:pool_pending": frozenset(
+        {"kv_transfer-02", "kv_transfer-03", "kv_transfer-04", "kv_transfer-06"}
+    ),
+    "group:hybrid_request_tasks": frozenset(
+        {
+            "mooncake_hybrid_connector-04",
+            "mooncake_hybrid_connector-05",
+            "mooncake_hybrid_connector-13",
+            "mooncake_hybrid_connector-18",
+        }
+    ),
     # C34 group 6: V44, V46, V48 with the in-place V49, V50 and the tier-3 V47 share
     # _FRAME and _pd_queued in pd_hooks/engine.py.
     "group:engine_step_frame": frozenset(
         {"V44", "V46", "V47", "V48", "V49", "V50"}
     ),
+    # C34 group 7: V13 writes _HARMONY_RENDER and V14 reads it.
+    "group:harmony_render": frozenset({"V13", "V14"}),
+}
+
+#: The anchors that the decorators and helpers of pd_hooks implement, as
+#: (module, qualified name of the function they are applied to) -> the anchor's gate key.
+#: One decorator serves several anchors, and two of them serve anchors of the other repository as
+#: well (the Ascend subclasses of ActiveKVConnector), so the gate is decided by which function is
+#: being decorated and not by the decorator. The upstream anchor lines are not touched by this
+#: table: it only decides whether the patch records at that point or leaves it to the node side.
+HOOKED_ANCHORS: dict[tuple[str, str], str] = {
+    # V06, the render records (pd_hooks/render.py).
+    ("vllm.renderers.base", "BaseRenderer.render_prompts"): "V06",
+    ("vllm.renderers.base", "BaseRenderer.render_prompts_async"): "V06",
+    ("vllm.renderers.base", "BaseRenderer._build_tokens_prompt"): "V06",
+    # V16, the kv cache manager stages (pd_hooks/scheduler.py).
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.get_computed_blocks"): "V16",
+    (
+        "vllm.v1.core.kv_cache_manager",
+        "KVCacheManager.get_computed_blocks_for_connector",
+    ): "V16",
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.allocate_slots"): "V16",
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.free"): "V16",
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.remove_skipped_blocks"): "V16",
+    ("vllm.v1.core.kv_cache_manager", "KVCacheManager.pop_blocks_for_free"): "V16",
+    # V20, the schedule record itself.
+    ("vllm.v1.core.sched.scheduler", "Scheduler.schedule"): "V20",
+    # V57, the output processing scope.
+    ("vllm.v1.engine.output_processor", "OutputProcessor.process_outputs"): "V57",
+    # V70, the block hash span.
+    ("vllm.v1.request", "Request.update_block_hashes"): "V70",
+    # V73, the worker's connector calls, and the Ascend subclasses that reach the same
+    # decorators through their own overrides (pcp-02, pcp-03).
+    ("vllm.v1.worker.gpu.kv_connector", "ActiveKVConnector._start_load_kv"): "V73",
+    ("vllm.v1.worker.gpu.kv_connector", "ActiveKVConnector.finish_forward"): "V73",
+    ("vllm.v1.worker.gpu.kv_connector", "ActiveKVConnector.finalize_step"): "V73",
+    ("vllm_ascend.hisparse.pcp", "PCPHiSparseConnector._start_load_kv"): "pcp-02",
+    ("vllm_ascend.hisparse.pcp", "PCPHiSparseConnector.finish_forward"): "pcp-03",
+    # V77, the worker wrapper's two entry points.
+    ("vllm.v1.worker.worker_base", "WorkerWrapperBase.init_device"): "V77",
+    ("vllm.v1.worker.worker_base", "WorkerWrapperBase.execute_model"): "V77",
+    # V80, the model runner's execution and sampling.
+    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner.execute_model"): "V80",
+    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner.sample_tokens"): "V80",
 }
 
 _HOOKED_ENTRY = re.compile(r"\A[A-Za-z0-9_.:-]+\Z")
@@ -272,7 +354,60 @@ def point_hooked(*points: str | None, group: str | None = None) -> bool:
             return False
         if resolved in listed:
             return True
-        return bool(HOOKED_GROUPS.get(resolved, frozenset()) & listed)
+        members = HOOKED_GROUPS.get(resolved, frozenset())
+        closed = bool(members & listed)
+        if closed:
+            _note_group_closure(resolved, members & listed)
+        return closed
+    except Exception:
+        return False
+
+
+_CLOSED_GROUPS: set[str] = set()
+
+
+def _note_group_closure(group: str, listed) -> None:
+    """A list that names part of a coupling group switches the whole group. Recorded once per group
+    and per process, so that the three sides can be compared in the lab: the node side writes
+    `group_closure` as well."""
+    try:
+        if group in _CLOSED_GROUPS:
+            return
+        _CLOSED_GROUPS.add(group)
+        note_selfcheck(
+            group, "group_closure listed=%s" % ",".join(sorted(listed))
+        )
+    except Exception:
+        pass
+
+
+def anchor_of(func) -> str | None:
+    """The gate key of the anchor a hook is applied to, by the function it is applied to."""
+    try:
+        return HOOKED_ANCHORS.get(
+            (getattr(func, "__module__", ""), getattr(func, "__qualname__", ""))
+        )
+    except Exception:
+        return None
+
+
+def hooked_decoration(func, group: str | None = None) -> bool:
+    """Whether the node side records the anchor this hook is applied to, which makes the hook give
+    way: the decorator returns the function unchanged and nothing of this side runs at that point.
+
+    Decided once, when the decorator is applied, because the list is read once per process. An
+    anchor that is missing from HOOKED_ANCHORS is recorded here so that the lab sees the hole
+    instead of a point that records on both sides (R4)."""
+    try:
+        if not hooked_points():
+            return False
+        anchor = anchor_of(func)
+        if anchor is None:
+            note_selfcheck(
+                getattr(func, "__qualname__", "?"), "anchor not in HOOKED_ANCHORS"
+            )
+            return False
+        return point_hooked(anchor, group=group)
     except Exception:
         return False
 

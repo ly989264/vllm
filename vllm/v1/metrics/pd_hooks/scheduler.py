@@ -78,6 +78,9 @@ def pd_range(stage: str):
     """Keep actual manager call ranges separate from scheduler residual time."""
 
     def decorate(method):
+        if diag.hooked_decoration(method):
+            return method
+
         @wraps(method)
         def observed(self, *args, **kwargs):
             outer = self._pd_range_depth == 0
@@ -130,6 +133,9 @@ def init_decode(sched, vllm_config) -> None:
 
 def schedule_scope(schedule):
     """Scheduler.schedule: one core_summary[execution] around the whole call."""
+
+    if diag.hooked_decoration(schedule):
+        return schedule
 
     @wraps(schedule)
     def wrapper(sched, *args, **kwargs):

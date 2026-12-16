@@ -398,6 +398,9 @@ def queue_transition(
 def hash_scope(update_block_hashes):
     """Request.update_block_hashes: one hash_span around a block hasher call."""
 
+    if diag.hooked_decoration(update_block_hashes):
+        return update_block_hashes
+
     @wraps(update_block_hashes)
     def wrapper(self, *args, **kwargs):
         if self._block_hasher is None:

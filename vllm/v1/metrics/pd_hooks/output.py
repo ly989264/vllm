@@ -265,6 +265,9 @@ _TERMINAL: contextvars.ContextVar[list | None] = contextvars.ContextVar(
 def outputs_scope(process_outputs):
     """OutputProcessor.process_outputs: close a request whose finishing raised."""
 
+    if diag.hooked_decoration(process_outputs):
+        return process_outputs
+
     @wraps(process_outputs)
     def wrapper(self, *args, **kwargs):
         pending: list = []

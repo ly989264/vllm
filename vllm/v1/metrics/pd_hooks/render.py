@@ -126,6 +126,9 @@ def with_tokenizer_boundary(build_tokens_prompt):
     built, and the built prompt carries it.
     """
 
+    if diag.hooked_decoration(build_tokens_prompt):
+        return build_tokens_prompt
+
     @wraps(build_tokens_prompt)
     def call(*args, **kwargs):
         boundary = tokenizer_boundary()
@@ -164,6 +167,8 @@ def render_scope(source: str):
     """BaseRenderer.render_prompts(_async): one render record for all prompts."""
 
     def decorate(render_prompts):
+        if diag.hooked_decoration(render_prompts):
+            return render_prompts
         if inspect.iscoroutinefunction(render_prompts):
 
             @wraps(render_prompts)
@@ -204,10 +209,17 @@ _HARMONY_RENDER: contextvars.ContextVar[dict[str, Any] | None] = (
     contextvars.ContextVar("pd_harmony_render", default=None)
 )
 
+#: C34 group 7: V13 writes _HARMONY_RENDER and V14 reads it, so the two move together.
+GROUP_HARMONY_RENDER = "group:harmony_render"
+
 
 def harmony_render(render_for_completion, messages):
     """Harmony renders and tokenizes in one call: a render record that includes
     tokenization and a fused tokenize record. The timing is kept for the boundary."""
+    if diag.point_hooked("V13", group=GROUP_HARMONY_RENDER):
+        # The node side records this point and keeps the timing of the group's two halves
+        # together; here only the render itself runs.
+        return render_for_completion(messages)
     with diag.span(
         "render",
         source="harmony_render_for_completion",
@@ -222,8 +234,15 @@ def harmony_render(render_for_completion, messages):
 
 def harmony_rendered_boundary(engine_input) -> None:
     """The boundary of the engine input built from the last harmony_render."""
+    if diag.point_hooked("V14", group=GROUP_HARMONY_RENDER):
+        return
     timing = _HARMONY_RENDER.get()
     _HARMONY_RENDER.set(None)
+    if timing is None:
+        # The producer of the group (V13) did not run: without a timing the boundary cannot be
+        # built, and reading it would raise. The skip is recorded instead (C34 group 7).
+        diag.note_selfcheck("V14", "no harmony render timing")
+        return
     harmony_fused_boundary(engine_input, timing)
 
 

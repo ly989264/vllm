@@ -160,6 +160,9 @@ def pd_execution_context(owner: Any, scheduler_output: Any) -> dict[str, Any]:
 def pd_execution(method):
     """Retain explicit execution identity across the execute/sample split."""
 
+    if diag.hooked_decoration(method):
+        return method
+
     @wraps(method)
     def wrapped(self, scheduler_output, *args, **kwargs):
         dummy_run = kwargs.get("dummy_run", args[1] if len(args) > 1 else False)
@@ -189,6 +192,9 @@ def pd_execution(method):
 
 def pd_sample(method):
     """Restore the originating execute identity, including deferred MTP work."""
+
+    if diag.hooked_decoration(method):
+        return method
 
     @wraps(method)
     def wrapped(self, *args, **kwargs):
@@ -354,6 +360,9 @@ def load_submit_scope(start_load_kv):
     """ActiveKVConnector._start_load_kv: the KV load submission in its step's context. The only submission path
     of the worker, both for a load this step waits for and for one started after forward."""
 
+    if diag.hooked_decoration(start_load_kv):
+        return start_load_kv
+
     @wraps(start_load_kv)
     def wrapped(self, *args, **kwargs):
         with diag.scope(**self._pd_context), diag.kv_load_submit_span(self.vllm_config):
@@ -364,6 +373,9 @@ def load_submit_scope(start_load_kv):
 
 def connector_scope(method):
     """ActiveKVConnector.finish_forward: the connector call in its step's context."""
+
+    if diag.hooked_decoration(method):
+        return method
 
     @wraps(method)
     def wrapped(self, *args, **kwargs):
@@ -408,6 +420,9 @@ def finalize_scope(finalize_kv_connector):
     """ActiveKVConnector.finalize_step: the deferred finalize in the context of its step. A step defers when the
     instance has a draft model (the runner passes defer_finalize), so one step takes either this path or the wait
     inside post_forward, never both."""
+
+    if diag.hooked_decoration(finalize_kv_connector):
+        return finalize_kv_connector
 
     @wraps(finalize_kv_connector)
     def wrapped(*args, **kwargs):
@@ -519,6 +534,9 @@ def execute_scope(execute_model):
     """WorkerWrapperBase.execute_model: the execution's context (kept for sample_tokens)
     and the startup timing line of the first execution."""
 
+    if diag.hooked_decoration(execute_model):
+        return execute_model
+
     @wraps(execute_model)
     def wrapped(self, scheduler_output):
         with wrapper_execute(self, scheduler_output) as context:
@@ -531,6 +549,9 @@ def execute_scope(execute_model):
 
 def init_device_scope(init_device):
     """WorkerWrapperBase.init_device: startup() once the device is initialized."""
+
+    if diag.hooked_decoration(init_device):
+        return init_device
 
     @wraps(init_device)
     def wrapped(self, *args, **kwargs):
