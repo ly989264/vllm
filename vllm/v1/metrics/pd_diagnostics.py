@@ -317,7 +317,7 @@ STAGE_B_GATING: dict[str, str] = {
     "V17": "state: KVCacheManager._pd_range_depth and pd_stage_ns, read by V16",
     "V20": "gate: scheduler.schedule_scope (by anchor), scheduler.shutdown",
     "V21": "state: Scheduler._pd_decode, _pd_engine_id and _pd_kv_ready_open",
-    "V22": "state: the candidate wait of request.queue_transition (group:candidate_wait)",
+    "V22": "gate: the candidate wait of request.queue_transition (group:candidate_wait)",
     "V23": "gate: scheduler.after_schedule, the request_ids of the step record",
     "V25": "state: the request identity and the queue start of Scheduler.add_request",
     "V27": "gate: scheduler.kv_ready_promoted",

@@ -223,9 +223,14 @@ def queue_transition(
 ) -> None:
     """Measure initial enqueue to first candidate, excluding retry waits.
 
-    The "queued" and "candidate" transitions (V25, V22) write no record: they are the wait
-    accounting the terminal record below reads, and for V22 the state the Ascend scheduler of
-    coupling group 4 reads as well, so neither is gated (C35, STAGE_B_GATING).
+    The "queued" transition (V25) writes no record: it is the wait accounting the terminal record
+    below reads, and it is not gated (C35, STAGE_B_GATING).
+
+    The "candidate" transition (V22, group:candidate_wait) writes no record either, but its wait
+    accounting is not idempotent -- every call appends an episode to pd_queue_ranges -- so with the
+    group moved out this branch would record the same wait twice. It therefore gives way as a whole
+    when the group is hooked: the node side writes these same request attributes, and the terminal
+    record below, which stays here, reads them either way (C35, R4).
     """
     if self.pd_terminal_emitted:
         return
@@ -235,6 +240,8 @@ def queue_transition(
             self.pd_wait_start_ns = self.pd_queue_start_ns
         return
     if transition == "candidate":
+        if diag.point_hooked("V22", group="group:candidate_wait"):
+            return
         start = self.pd_wait_start_ns
         if start is None:
             return

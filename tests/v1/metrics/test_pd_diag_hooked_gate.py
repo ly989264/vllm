@@ -562,7 +562,7 @@ def test_every_stage_b_anchor_has_one_of_the_three_answers_in_the_table(modules)
         assert kind in ("gate", "silent", "state"), note
         kinds[kind] = kinds.get(kind, 0) + 1
     assert len(diag.STAGE_B_GATING) == 41
-    assert kinds == {"gate": 30, "state": 11}
+    assert kinds == {"gate": 31, "state": 10}
     # The three anchors of NPUModelRunner.sample record through this repository's helpers.
     assert {"model_runner-05", "model_runner-06", "model_runner-07"} <= set(
         diag.STAGE_B_GATING
@@ -971,3 +971,49 @@ def test_the_execution_count_does_not_raise_without_a_summary(hooks):
     _gate(diag, "V20")
     hook.scheduler.after_schedule(sched, {"r1": 3}, {}, output, [], 3)
     assert sched.requests["r1"].pd_executions == 1
+
+
+def test_the_candidate_wait_gives_way_as_a_whole_and_the_terminal_record_still_reads_it(hooks):
+    """V22 (group:candidate_wait): the candidate branch writes no record, but its wait accounting is
+    not idempotent -- every call appends an episode -- so with the group moved out the branch gives
+    way as a whole instead of writing the same wait a second time (R4). The terminal record stays
+    here and reads the same attributes, whichever side wrote them (C35)."""
+    diag, hook = hooks
+    _written(diag)
+
+    class _Request:
+        def __init__(self):
+            self.request_id = "r1"
+            self.pd_terminal_emitted = False
+            self.pd_queue_start_ns = None
+            self.pd_wait_start_ns = None
+            self.pd_queue_valid = True
+            self.pd_wait_episode = 0
+            self.pd_wait_total_ns = None
+            self.pd_initial_wait_ns = None
+            self.pd_queue_end_ns = None
+            self.pd_queue_ranges: list = []
+
+    _gate(diag, None)
+    patched = _Request()
+    hook.request.queue_transition(patched, "queued")
+    assert patched.pd_queue_start_ns is not None
+    hook.request.queue_transition(patched, "candidate")
+    assert patched.pd_wait_episode == 1
+    assert len(patched.pd_queue_ranges) == 1
+    assert patched.pd_queue_ranges[0]["transition"] == "candidate"
+    assert patched.pd_wait_start_ns is None
+
+    # The group in the list: the queue start of V25 is still taken here, because V25 is a state
+    # answer of its own, and the candidate branch leaves everything to the node side.
+    for listed in ("V22", "group:candidate_wait"):
+        _gate(diag, listed)
+        given_way = _Request()
+        hook.request.queue_transition(given_way, "queued")
+        assert given_way.pd_queue_start_ns is not None
+        start = given_way.pd_wait_start_ns
+        hook.request.queue_transition(given_way, "candidate")
+        assert given_way.pd_queue_ranges == []        # not one episode of this side
+        assert given_way.pd_wait_episode == 0
+        assert given_way.pd_wait_start_ns == start    # the wait is still open for the node side
+        assert given_way.pd_queue_end_ns is None
