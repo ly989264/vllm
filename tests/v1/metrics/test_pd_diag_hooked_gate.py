@@ -1017,3 +1017,109 @@ def test_the_candidate_wait_gives_way_as_a_whole_and_the_terminal_record_still_r
         assert given_way.pd_wait_episode == 0
         assert given_way.pd_wait_start_ns == start    # the wait is still open for the node side
         assert given_way.pd_queue_end_ns is None
+
+
+def _engine_core(diag, engine, fail: BaseException | None = None):
+    """The least of an EngineCore that schedule() reads."""
+
+    class _Scheduler:
+        _pd_engine_id = "engine-1"
+        calls = 0
+
+        def schedule(self, throttle):
+            type(self).calls += 1
+            if fail is not None:
+                raise fail
+            return types.SimpleNamespace(
+                pd_execution_id=None, num_scheduled_tokens={"r1": 3}, total_num_scheduled_tokens=3
+            )
+
+    class _Core:
+        scheduler = _Scheduler()
+        vllm_config = types.SimpleNamespace(
+            parallel_config=types.SimpleNamespace(data_parallel_index=0)
+        )
+
+        def _should_throttle_prefills(self):
+            return False
+
+    return _Core()
+
+
+def test_a_silent_step_summary_is_delivered_to_the_engine_core_instead_of_dropped(modules):
+    """group:engine_step_frame, A of the C19/C20 revision: the summary of a step whose group records
+    on the node side is built here as before and writes nothing here, and its assembled record waits
+    on the engine core for the node side's wrapper. Two executions of one batch queue call keep their
+    own records and their own execution ids."""
+    diag, engine = modules
+    written = _written(diag)
+    core = _engine_core(diag, engine)
+
+    _gate(diag, "group:engine_step_frame")
+    first_output, first = engine.schedule(core)
+    second_output, second = engine.schedule(core)
+    assert first.silent and second.silent
+    assert first_output.pd_execution_id != second_output.pd_execution_id
+
+    first.finish()
+    second.finish()
+    assert written == []                                  # nothing of this side is written
+    queued = engine.record_queue(core)
+    assert [event for event, _ in queued] == ["core_summary", "core_summary"]
+    assert [values["execution_id"] for _, values in queued] == [
+        first_output.pd_execution_id,
+        second_output.pd_execution_id,
+    ]
+    # The whole assembled record, the same mapping _write would have been given.
+    assert {"stages", "links", "status", "complete", "dropped_observations"} <= set(queued[0][1])
+    assert queued[0][1]["request_ids"] == ["r1"]
+    assert queued[0][1]["status"] == "ok"
+
+    # With the group out of the list the record is written here and nothing is queued.
+    _gate(diag, None)
+    third_output, third = engine.schedule(core)
+    third.finish()
+    assert written == ["core_summary"]
+    assert len(engine.record_queue(core)) == 2
+
+
+def test_the_delivered_records_are_capped_and_the_overflow_is_counted(modules):
+    """The queue is bounded: a step that never reached the wrapper that takes its record would
+    otherwise keep it for good. Past the cap the record is dropped and counted, never the cap."""
+    diag, engine = modules
+    _written(diag)
+    core = _engine_core(diag, engine)
+    _gate(diag, "group:engine_step_frame")
+
+    for _ in range(engine._RECORD_QUEUE_LIMIT + 3):
+        _, summary = engine.schedule(core)
+        summary.finish()
+
+    assert len(engine.record_queue(core)) == engine._RECORD_QUEUE_LIMIT
+    assert core.__dict__["_pd_record_overflow"] == 3
+
+
+def test_a_failed_or_cancelled_step_summary_is_delivered_too(modules):
+    """The failing paths: the summary a failed schedule finishes, and the ones a shutdown cancels,
+    reach the node side's wrapper with their status, so a step that ended badly is still one record
+    and not a hole in the series."""
+    diag, engine = modules
+    _written(diag)
+    core = _engine_core(diag, engine, fail=RuntimeError("no slots"))
+    _gate(diag, "group:engine_step_frame")
+
+    with pytest.raises(RuntimeError, match="no slots"):
+        engine.schedule(core)
+    queued = engine.record_queue(core)
+    assert len(queued) == 1
+    assert queued[0][1]["status"] == "error"
+    assert queued[0][1]["error_type"] == "RuntimeError"
+    assert queued[0][1]["complete"] is False
+
+    waiting = _engine_core(diag, engine)
+    _, summary = engine.schedule(waiting)
+    engine.finish_queued_on_shutdown([(None, None, None, summary)])
+    cancelled = engine.record_queue(waiting)
+    assert len(cancelled) == 1
+    assert cancelled[0][1]["status"] == "cancelled"
+    assert cancelled[0][1]["completion"] == "shutdown"

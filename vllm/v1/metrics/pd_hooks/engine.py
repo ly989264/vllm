@@ -127,6 +127,35 @@ def attach_output_identity(
             )
 
 
+#: How many assembled step records one EngineCore holds for the node side at a time. A step that
+#: never reached the wrapper that takes them (a dispatch that failed before the step returned) would
+#: otherwise keep its record here for good, so the queue is bounded and the overflow is counted.
+_RECORD_QUEUE_LIMIT = 64
+
+
+def record_queue(self) -> list:
+    """The assembled records of this EngineCore's silent step summaries, in the order they were
+    finished, waiting for the node side's wrapper of group 6 to take them."""
+    queue = self.__dict__.get("_pd_record_queue")
+    if queue is None:
+        queue = self.__dict__["_pd_record_queue"] = []
+    return queue
+
+
+def _queue_record(self, event: str, values: dict) -> None:
+    """Receive one finished silent summary. Never raises: it runs inside Batch.finish."""
+    try:
+        queue = record_queue(self)
+        if len(queue) >= _RECORD_QUEUE_LIMIT:
+            self.__dict__["_pd_record_overflow"] = (
+                self.__dict__.get("_pd_record_overflow", 0) + 1
+            )
+            return
+        queue.append((event, values))
+    except Exception:
+        pass
+
+
 def schedule(self) -> tuple[SchedulerOutput, diag.Batch]:
     summary = diag.Batch(
         "core_summary",
@@ -143,6 +172,12 @@ def schedule(self) -> tuple[SchedulerOutput, diag.Batch]:
         prompt_index=None,
         batch_shared=True,
     )
+    if summary.silent:
+        # The node side's wrapper sits outside the step and cannot reach this summary once the step
+        # has returned: _FRAME is reset and _pd_queued popped before that. So the record is handed
+        # to a bounded queue on this EngineCore while the summary is still here, and the wrapper
+        # writes what it finds there at the end of the step (A of the C19/C20 revision).
+        summary.deliver_to(lambda event, values: _queue_record(self, event, values))
     try:
         with diag.collect(summary):
             output = self.scheduler.schedule(self._should_throttle_prefills())

@@ -999,6 +999,8 @@ class Batch:
         self.closed = False
         self._lock = threading.RLock()
         self._dropped = 0
+        # Where a silent summary's assembled record goes, if anywhere. Set by deliver_to.
+        self.receiver: Any = None
 
     # A Batch is live diagnostic state with a lock. When an object that refers to it is deep-copied or pickled (for
     # example RequestOutput.metrics, a RequestStateStats), the copy gets None in its place instead of failing.
@@ -1007,6 +1009,18 @@ class Batch:
 
     def __reduce__(self):
         return (_no_batch, ())
+
+    def deliver_to(self, receiver: Any) -> None:
+        """Hand this summary's record to ``receiver(event, values)`` when it is finished instead of
+        dropping it, for a summary that is silent because its points record on the node side (P9).
+
+        The node side's wrapper is outside the construct that built the summary and cannot reach it
+        once that construct has returned, so the record is delivered while it still can be and the
+        wrapper takes it from where the receiver put it. The receiver is called outside this
+        object's lock, exactly once, and what it is given is the whole assembled record, the same
+        mapping ``_write`` would have been given.
+        """
+        self.receiver = receiver
 
     def update(self, **fields: Any) -> None:
         with self._lock:
@@ -1147,7 +1161,14 @@ class Batch:
                 "dropped_observations": self._dropped,
             }
         if self.silent:
-            return                  # recorded on the node side in this round (P9)
+            receiver = self.receiver
+            if receiver is None:
+                return              # recorded on the node side in this round (P9)
+            try:                    # delivered for the node side to write; never a serving failure
+                receiver(self.event, values)
+            except Exception:
+                pass
+            return
         _write(self.event, values)
 
 
