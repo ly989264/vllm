@@ -365,6 +365,42 @@ def test_prefill_kv_computed_edge_cases():
     assert finished_req2.request_id == "test-req-004"
 
 
+@pytest.mark.parametrize(
+    "output_gaps, expected_max_itl",
+    [([], None), ([0.25, 0.5, 0.25], 0.5)],
+)
+def test_finished_request_latency_fields(output_gaps, expected_max_itl):
+    """first_token_latency is the arrival-to-first-output interval and max_itl
+    the largest gap between consecutive outputs, None with a single output."""
+    iteration_stats = IterationStats()
+    iteration_stats.iteration_timestamp = 7.0
+    req_stats = RequestStateStats(arrival_time=2.5)
+
+    engine_core_timestamps = [10.0]
+    for gap in output_gaps:
+        engine_core_timestamps.append(engine_core_timestamps[-1] + gap)
+    for index, engine_core_timestamp in enumerate(engine_core_timestamps):
+        iteration_stats.update_from_output(
+            EngineCoreOutput(request_id="r", new_token_ids=[1]),
+            engine_core_timestamp=engine_core_timestamp,
+            is_prefilling=index == 0,
+            req_stats=req_stats,
+            lora_states=LoRARequestStates(),
+            lora_name=None,
+        )
+    iteration_stats.update_from_finished_request(
+        finish_reason=FinishReason.STOP,
+        request_id="r",
+        num_prompt_tokens=8,
+        max_tokens_param=8,
+        req_stats=req_stats,
+    )
+
+    finished_req = iteration_stats.finished_requests[0]
+    assert finished_req.first_token_latency == 4.5
+    assert finished_req.max_itl == expected_max_itl
+
+
 def test_prompt_token_stats_all_computed():
     """Test all tokens computed locally, no caching."""
     stats = PromptTokenStats()

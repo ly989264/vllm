@@ -232,6 +232,8 @@ class RequestState:
         self.queue = queue
         self.num_cached_tokens = 0
         self.num_cache_creation_tokens = 0
+        self.num_local_cached_tokens = 0
+        self.num_external_cached_tokens = 0
         self.remote_prefill_cached_tokens = remote_prefill_cached_tokens
         # Per-sequence spec-decode accumulator; arrives once (on finish) via
         # EngineCoreOutput, then attached to this sequence's CompletionOutput.
@@ -290,6 +292,8 @@ class RequestState:
             return
 
         self.num_cache_creation_tokens = stats.num_cache_creation_tokens
+        self.num_local_cached_tokens = stats.num_local_cached_tokens
+        self.num_external_cached_tokens = stats.num_external_cached_tokens
         if self.parent_req is not None:
             self.parent_req.observe_prefill(
                 self.num_cached_tokens, self.num_cache_creation_tokens
@@ -1075,6 +1079,9 @@ class OutputProcessor:
             max_tokens_param=req_state.max_tokens_param,
             req_stats=req_state.stats,
             num_cached_tokens=req_state.num_cached_tokens,
+            num_local_cached_tokens=req_state.num_local_cached_tokens,
+            num_external_cached_tokens=req_state.num_external_cached_tokens,
+            remote_prefill_cached_tokens=req_state.remote_prefill_cached_tokens,
         )
         self.lora_states.request_finished(req_state.request_id, req_state.lora_name)
 

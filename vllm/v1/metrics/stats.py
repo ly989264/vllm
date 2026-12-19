@@ -290,6 +290,9 @@ class RequestStateStats:
     # first token latency
     first_token_latency: float = 0.0
 
+    # Largest interval between two outputs; None until a second output arrives
+    max_itl: float | None = None
+
     # Track if this request is corrupted (NaNs in logits)
     is_corrupted: bool = False
 
@@ -318,6 +321,14 @@ class FinishedRequestStats:
     mean_time_per_output_token: float = 0.0
     is_corrupted: bool = False
     num_cached_tokens: int = 0
+    # This instance's own hits, kept separate because num_cached_tokens is
+    # overridden by remote_prefill_cached_tokens after a remote prefill.
+    num_local_cached_tokens: int = 0
+    num_external_cached_tokens: int = 0
+    remote_prefill_cached_tokens: int | None = None
+    first_token_latency: float = 0.0
+    # None when the request produced fewer than two outputs.
+    max_itl: float | None = None
 
 
 @dataclass(slots=True)
@@ -587,6 +598,8 @@ class IterationStats:
         else:
             itl = engine_core_timestamp - req_stats.last_token_ts
             self.inter_token_latencies_iter.append(itl)
+            if req_stats.max_itl is None or itl > req_stats.max_itl:
+                req_stats.max_itl = itl
 
         req_stats.last_token_ts = engine_core_timestamp
 
@@ -622,6 +635,9 @@ class IterationStats:
         max_tokens_param: int | None,
         req_stats: RequestStateStats,
         num_cached_tokens: int = 0,
+        num_local_cached_tokens: int = 0,
+        num_external_cached_tokens: int = 0,
+        remote_prefill_cached_tokens: int | None = None,
     ):
         e2e_latency = self._time_since(req_stats.arrival_time)
 
@@ -662,6 +678,11 @@ class IterationStats:
             mean_time_per_output_token=mean_time_per_output_token,
             is_corrupted=req_stats.is_corrupted,
             num_cached_tokens=num_cached_tokens,
+            num_local_cached_tokens=num_local_cached_tokens,
+            num_external_cached_tokens=num_external_cached_tokens,
+            remote_prefill_cached_tokens=remote_prefill_cached_tokens,
+            first_token_latency=req_stats.first_token_latency,
+            max_itl=req_stats.max_itl,
         )
         self.finished_requests.append(finished_req)
 
