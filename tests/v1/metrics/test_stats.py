@@ -365,6 +365,102 @@ def test_prefill_kv_computed_edge_cases():
     assert finished_req2.request_id == "test-req-004"
 
 
+@pytest.mark.parametrize(
+    ("step_tokens", "output_gaps", "trailing_empty_error", "expected_max_itl"),
+    [
+        ([[1]], [], False, None),
+        ([[1], [2], [3], [4]], [0.25, 0.5, 0.25], False, 0.5),
+        # Speculative decoding (MTP/Eagle): multiple tokens in one step still
+        # form a single output step, matching inter_token_latencies_iter.
+        ([[1, 2, 3]], [], False, None),
+        ([[1], [2, 3, 4], [5, 6]], [0.75, 0.25], False, 0.75),
+        # A terminal error output with no tokens must not inflate max_itl.
+        ([[1], [2]], [0.375], True, 0.375),
+        ([[1]], [], True, None),
+    ],
+)
+def test_finished_request_latency_fields(
+    step_tokens: list[list[int]],
+    output_gaps: list[float],
+    trailing_empty_error: bool,
+    expected_max_itl: float | None,
+):
+    """first_token_latency records the arrival-to-first-output interval and
+    max_itl the largest gap between consecutive output steps (None with < 2)."""
+    iteration_stats = IterationStats()
+    iteration_stats.iteration_timestamp = 7.0
+    req_stats = RequestStateStats(arrival_time=2.5)
+    lora_states = LoRARequestStates()
+
+    timestamps = [10.0]
+    for gap in output_gaps:
+        timestamps.append(timestamps[-1] + gap)
+    for index, (tokens, ts) in enumerate(zip(step_tokens, timestamps, strict=True)):
+        iteration_stats.update_from_output(
+            EngineCoreOutput(request_id="r", new_token_ids=tokens),
+            engine_core_timestamp=ts,
+            is_prefilling=index == 0,
+            req_stats=req_stats,
+            lora_states=lora_states,
+            lora_name=None,
+        )
+    if trailing_empty_error:
+        iteration_stats.update_from_output(
+            EngineCoreOutput(
+                request_id="r", new_token_ids=[], finish_reason=FinishReason.ERROR
+            ),
+            engine_core_timestamp=timestamps[-1] + 9.0,
+            is_prefilling=False,
+            req_stats=req_stats,
+            lora_states=lora_states,
+            lora_name=None,
+        )
+    finish_reason = FinishReason.ERROR if trailing_empty_error else FinishReason.STOP
+    iteration_stats.update_from_finished_request(
+        finish_reason=finish_reason,
+        request_id="r",
+        num_prompt_tokens=8,
+        max_tokens_param=8,
+        req_stats=req_stats,
+    )
+
+    finished_req = iteration_stats.finished_requests[0]
+    assert finished_req.first_token_latency == 4.5
+    assert finished_req.max_itl == expected_max_itl
+    assert iteration_stats.inter_token_latencies_iter == output_gaps
+
+
+@pytest.mark.parametrize("finish_reason", [FinishReason.ABORT, FinishReason.ERROR])
+def test_finished_request_without_output_leaves_latencies_none(finish_reason):
+    """A request that finishes before producing any token or pooling output
+    reports None for first_token_latency and max_itl instead of 0.0."""
+    iteration_stats = IterationStats()
+    iteration_stats.iteration_timestamp = 5.0
+    req_stats = RequestStateStats(arrival_time=1.0)
+
+    iteration_stats.update_from_output(
+        EngineCoreOutput(request_id="r", new_token_ids=[], finish_reason=finish_reason),
+        engine_core_timestamp=5.0,
+        is_prefilling=True,
+        req_stats=req_stats,
+        lora_states=LoRARequestStates(),
+        lora_name=None,
+    )
+    iteration_stats.update_from_finished_request(
+        finish_reason=finish_reason,
+        request_id="r",
+        num_prompt_tokens=8,
+        max_tokens_param=8,
+        req_stats=req_stats,
+    )
+
+    assert iteration_stats.time_to_first_tokens_iter == []
+    assert iteration_stats.inter_token_latencies_iter == []
+    finished_req = iteration_stats.finished_requests[0]
+    assert finished_req.first_token_latency is None
+    assert finished_req.max_itl is None
+
+
 def test_prompt_token_stats_all_computed():
     """Test all tokens computed locally, no caching."""
     stats = PromptTokenStats()

@@ -257,13 +257,23 @@ def test_request_lists_are_untracked():
     assert not gc.is_tracked(state.detokenizer.token_ids)
 
 
-@pytest.mark.parametrize("do_remote_prefill", [True, False])
-def test_remote_prefill_cached_tokens_override(do_remote_prefill: bool):
+@pytest.mark.parametrize(
+    ("do_remote_prefill", "num_local_cached_tokens", "num_external_cached_tokens"),
+    [(True, 0, 7), (True, 2, 5), (False, 2, 5), (False, 0, 0)],
+)
+def test_remote_prefill_cached_tokens_override(
+    do_remote_prefill: bool,
+    num_local_cached_tokens: int,
+    num_external_cached_tokens: int,
+):
     """P/D disaggregation: num_cached_tokens should report the P worker's
     cache hits (passed via kv_transfer_params) instead of the local count,
     which sees the KVs pulled from the remote prefill as a ~100% hit.
+
+    FinishedRequestStats preserves both the overridden num_cached_tokens and
+    this instance's own local/external cache-hit split.
     """
-    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=True)
 
     prompt_tokens = [1, 2, 3, 4, 5, 6, 7, 8]
     kv_transfer_params = {
@@ -275,7 +285,7 @@ def test_remote_prefill_cached_tokens_override(do_remote_prefill: bool):
         external_req_id="request-0",
         prompt_token_ids=prompt_tokens,
         mm_features=None,
-        arrival_time=0,
+        arrival_time=1.0,
         lora_request=None,
         cache_salt=None,
         data_parallel_rank=None,
@@ -290,23 +300,38 @@ def test_remote_prefill_cached_tokens_override(do_remote_prefill: bool):
     prefill_stats = PrefillStats()
     prefill_stats.set(
         num_prompt_tokens=len(prompt_tokens),
-        num_local_cached_tokens=0,
-        num_external_cached_tokens=len(prompt_tokens) - 1,
+        num_local_cached_tokens=num_local_cached_tokens,
+        num_external_cached_tokens=num_external_cached_tokens,
     )
+    iteration_stats = IterationStats()
+    iteration_stats.iteration_timestamp = 3.0
     processed = output_processor.process_outputs(
         [
             EngineCoreOutput(
                 request_id="request-0-int",
                 new_token_ids=[42],
+                finish_reason=FinishReason.LENGTH,
                 prefill_stats=prefill_stats,
             )
-        ]
+        ],
+        engine_core_timestamp=2.0,
+        iteration_stats=iteration_stats,
     )
     request_output = processed.request_outputs[0]
     if do_remote_prefill:
         assert request_output.num_cached_tokens == 5
     else:
-        assert request_output.num_cached_tokens == len(prompt_tokens) - 1
+        assert request_output.num_cached_tokens == (
+            num_local_cached_tokens + num_external_cached_tokens
+        )
+
+    (finished,) = iteration_stats.finished_requests
+    assert finished.num_cached_tokens == request_output.num_cached_tokens
+    assert finished.num_local_cached_tokens == num_local_cached_tokens
+    assert finished.num_external_cached_tokens == num_external_cached_tokens
+    assert finished.remote_prefill_cached_tokens == (5 if do_remote_prefill else None)
+    assert finished.first_token_latency == 2.0
+    assert finished.max_itl is None
 
 
 def test_request_stream_interval_raises_but_not_below_engine_default(
