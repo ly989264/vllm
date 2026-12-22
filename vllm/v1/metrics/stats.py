@@ -290,6 +290,9 @@ class RequestStateStats:
     # first token latency
     first_token_latency: float = 0.0
 
+    # Largest interval between consecutive output steps; None until a second output
+    max_itl: float | None = None
+
     # Track if this request is corrupted (NaNs in logits)
     is_corrupted: bool = False
 
@@ -318,6 +321,15 @@ class FinishedRequestStats:
     mean_time_per_output_token: float = 0.0
     is_corrupted: bool = False
     num_cached_tokens: int = 0
+    # This instance's own cache hits, preserved when remote_prefill_cached_tokens
+    # overrides num_cached_tokens on a disaggregated decode worker.
+    num_local_cached_tokens: int = 0
+    num_external_cached_tokens: int = 0
+    remote_prefill_cached_tokens: int | None = None
+    # Arrival-to-first-output latency in seconds; None if no output was produced.
+    first_token_latency: float | None = None
+    # Largest interval between consecutive output steps; None with < 2 outputs.
+    max_itl: float | None = None
 
 
 @dataclass(slots=True)
@@ -545,15 +557,13 @@ class IterationStats:
         lora_name: str | None,
     ):
         num_new_generation_tokens = len(output.new_token_ids)
+        has_output = bool(
+            num_new_generation_tokens or output.pooling_output is not None
+        )
 
         self.num_generation_tokens += num_new_generation_tokens
-        if is_prefilling:
-            if output.prefill_stats is not None:
-                self.prompt_token_stats.update_from_output(output.prefill_stats)
-
-            first_token_latency = self._time_since(req_stats.arrival_time)
-            self.time_to_first_tokens_iter.append(first_token_latency)
-            req_stats.first_token_latency = first_token_latency
+        if is_prefilling and output.prefill_stats is not None:
+            self.prompt_token_stats.update_from_output(output.prefill_stats)
 
         req_stats.num_generation_tokens += num_new_generation_tokens
 
@@ -581,14 +591,20 @@ class IterationStats:
                 lora_name,
             )
 
-        # Process the batch-level "new tokens" engine core event
-        if is_prefilling:
-            req_stats.first_token_ts = engine_core_timestamp
-        else:
-            itl = engine_core_timestamp - req_stats.last_token_ts
-            self.inter_token_latencies_iter.append(itl)
+        # Output timing: the first output records TTFT, later ones the ITL gap
+        if has_output:
+            if is_prefilling or req_stats.first_token_ts == 0.0:
+                first_token_latency = self._time_since(req_stats.arrival_time)
+                self.time_to_first_tokens_iter.append(first_token_latency)
+                req_stats.first_token_latency = first_token_latency
+                req_stats.first_token_ts = engine_core_timestamp
+            else:
+                itl = engine_core_timestamp - req_stats.last_token_ts
+                self.inter_token_latencies_iter.append(itl)
+                if req_stats.max_itl is None or itl > req_stats.max_itl:
+                    req_stats.max_itl = itl
 
-        req_stats.last_token_ts = engine_core_timestamp
+            req_stats.last_token_ts = engine_core_timestamp
 
     def update_from_events(
         self,
@@ -622,6 +638,9 @@ class IterationStats:
         max_tokens_param: int | None,
         req_stats: RequestStateStats,
         num_cached_tokens: int = 0,
+        num_local_cached_tokens: int = 0,
+        num_external_cached_tokens: int = 0,
+        remote_prefill_cached_tokens: int | None = None,
     ):
         e2e_latency = self._time_since(req_stats.arrival_time)
 
@@ -662,6 +681,15 @@ class IterationStats:
             mean_time_per_output_token=mean_time_per_output_token,
             is_corrupted=req_stats.is_corrupted,
             num_cached_tokens=num_cached_tokens,
+            num_local_cached_tokens=num_local_cached_tokens,
+            num_external_cached_tokens=num_external_cached_tokens,
+            remote_prefill_cached_tokens=remote_prefill_cached_tokens,
+            first_token_latency=(
+                req_stats.first_token_latency
+                if req_stats.first_token_ts > 0.0
+                else None
+            ),
+            max_itl=req_stats.max_itl,
         )
         self.finished_requests.append(finished_req)
 
