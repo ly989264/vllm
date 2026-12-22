@@ -26,6 +26,7 @@ from vllm.entrypoints.launchers.launcher import (
     create_server_socket,
 )
 from vllm.logger import init_logger
+from vllm.plugins import STAT_LOGGER_PLUGINS_GROUP, plugins_to_load
 from vllm.reasoning import ReasoningParserManager
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -232,6 +233,19 @@ def _supports_direct_launch(args: argparse.Namespace, config: VllmConfig) -> boo
     )
 
 
+def _should_collect_stats(vllm_config: VllmConfig, *, disable_log_stats: bool) -> bool:
+    # Tracing and Python stat-logger plugins read collected stats even when
+    # default stat logging (--disable-log-stats) is off.
+    return (
+        not disable_log_stats
+        or vllm_config.observability_config.otlp_traces_endpoint is not None
+        or (
+            not envs.VLLM_USE_RUST_FRONTEND
+            and bool(plugins_to_load(STAT_LOGGER_PLUGINS_GROUP))
+        )
+    )
+
+
 def run_headless(args: argparse.Namespace):
     if args.api_server_count > 1:
         raise ValueError("api_server_count can't be set in headless mode")
@@ -301,10 +315,8 @@ def run_headless(args: argparse.Namespace):
     # hybrid or external DP LB) also handshakes with them for their I/O.
     client_handshake_address = args.headless_client_handshake_address
 
-    # Tracing reads the collected stats without enabling stat logging.
-    collect_stats = (
-        not engine_args.disable_log_stats
-        or vllm_config.observability_config.otlp_traces_endpoint is not None
+    collect_stats = _should_collect_stats(
+        vllm_config, disable_log_stats=engine_args.disable_log_stats
     )
 
     executor_class = Executor.get_class(vllm_config)
@@ -407,10 +419,8 @@ def run_multi_api_server(args: argparse.Namespace):
         )
 
     executor_class = Executor.get_class(vllm_config)
-    # Tracing reads the collected stats without enabling stat logging.
-    collect_stats = (
-        not engine_args.disable_log_stats
-        or vllm_config.observability_config.otlp_traces_endpoint is not None
+    collect_stats = _should_collect_stats(
+        vllm_config, disable_log_stats=engine_args.disable_log_stats
     )
 
     parallel_config = vllm_config.parallel_config
